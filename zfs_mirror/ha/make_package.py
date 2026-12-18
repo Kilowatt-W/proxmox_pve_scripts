@@ -50,6 +50,7 @@ command_line:
         - stale_vms
         - failed_vms
         - problem
+        - trim
         - version
   - switch:
       name: ZFS mirror run
@@ -111,6 +112,24 @@ for vmid in a.vmids:
           size_gib: "{{{{ (({v}.get('bytes') or 0) / 1073741824) | round(2) }}}}"
           duration_s: "{{{{ {v}.get('seconds') }}}}"
           age_h: "{{{{ {v}.get('age_hours') }}}}"
+"""
+for side, label in (("local", "source"), ("remote", "target")):
+    t = f"((state_attr('{S}', 'trim') or {{}}).get('{side}') or {{}})"
+    out += f"""      - name: ZFS TRIM {label}
+        unique_id: zfs_mirror_trim_{side}
+        unit_of_measurement: "%"
+        icon: mdi:harddisk
+        state: "{{{{ {t}.get('percent') }}}}"
+        availability: "{{{{ {t}.get('percent') is not none }}}}"
+        attributes:
+          host: "{{{{ {t}.get('host') }}}}"
+          state: "{{{{ {t}.get('state') }}}}"
+          started: "{{{{ {t}.get('started') }}}}"
+          completed: "{{{{ {t}.get('completed') }}}}"
+          autotrim: "{{{{ {t}.get('autotrim') }}}}"
+          periodic: "{{{{ {t}.get('periodic') }}}}"
+          checked: "{{{{ {t}.get('checked') }}}}"
+          online: "{{{{ {t}.get('online') }}}}"
 """
 out += f"""  - binary_sensor:
       - name: ZFS mirror problem

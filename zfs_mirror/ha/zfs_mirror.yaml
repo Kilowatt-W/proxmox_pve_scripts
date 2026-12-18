@@ -25,6 +25,7 @@ command_line:
         - stale_vms
         - failed_vms
         - problem
+        - trim
         - version
   - switch:
       name: ZFS mirror run
@@ -111,6 +112,36 @@ template:
           size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
           duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('seconds') }}"
           age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('age_hours') }}"
+      - name: ZFS TRIM source
+        unique_id: zfs_mirror_trim_local
+        unit_of_measurement: "%"
+        icon: mdi:harddisk
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('percent') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('percent') is not none }}"
+        attributes:
+          host: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('host') }}"
+          state: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('state') }}"
+          started: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('started') }}"
+          completed: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('completed') }}"
+          autotrim: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('autotrim') }}"
+          periodic: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('periodic') }}"
+          checked: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('checked') }}"
+          online: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('local') or {}).get('online') }}"
+      - name: ZFS TRIM target
+        unique_id: zfs_mirror_trim_remote
+        unit_of_measurement: "%"
+        icon: mdi:harddisk
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('percent') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('percent') is not none }}"
+        attributes:
+          host: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('host') }}"
+          state: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('state') }}"
+          started: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('started') }}"
+          completed: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('completed') }}"
+          autotrim: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('autotrim') }}"
+          periodic: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('periodic') }}"
+          checked: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('checked') }}"
+          online: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('online') }}"
   - binary_sensor:
       - name: ZFS mirror problem
         unique_id: zfs_mirror_problem

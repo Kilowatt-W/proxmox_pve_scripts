@@ -32,11 +32,13 @@ import tempfile
 import threading
 import time
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 CONF_PATH = "/etc/zfs-mirror.conf"
 STATE_DIR = "/var/lib/zfs-mirror"
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")
 REQUEST_FILE = os.path.join(STATE_DIR, "request.json")
+TRIM_CACHE = os.path.join(STATE_DIR, "trim-remote.json")
+TRIM_CACHE_SECONDS = 300
 LOG_DIR = "/var/log/zfs-mirror"
 LOCK_FILE = "/run/zfs-mirror.lock"
 SERVICE = "zfs-mirror.service"
@@ -299,6 +301,87 @@ def estimate(send_args):
         if len(parts) >= 2 and parts[0] == "size" and parts[1].isdigit():
             return int(parts[1])
     return 0
+
+
+TRIM_RE = re.compile(r"\((?:(\d+)% trimmed(?:, (suspended|canceled))?, (started|completed) at ([^)]+)"
+                     r"|(untrimmed)|(trim unsupported))\)")
+
+
+def parse_trim(status_text):
+    """TRIM state of the leaf vdevs in `zpool status -t` output."""
+    disks = []
+    for line in status_text.splitlines():
+        m = TRIM_RE.search(line)
+        if not m:
+            continue
+        name = line.split()[0]
+        if m.group(5):
+            disks.append({"disk": name, "state": "untrimmed", "percent": 0})
+        elif m.group(6):
+            disks.append({"disk": name, "state": "unsupported", "percent": None})
+        else:
+            pct, flag, when, at = int(m.group(1)), m.group(2), m.group(3), m.group(4).strip()
+            state = flag or ("completed" if when == "completed" else "trimming")
+            disks.append({"disk": name, "state": state, "percent": pct, when: at})
+    return disks
+
+
+def summarize_trim(disks):
+    """One state for the pool: the least advanced disk decides."""
+    if not disks:
+        return {"state": "unknown", "percent": None}
+    order = ["trimming", "suspended", "canceled", "untrimmed", "completed", "unsupported"]
+    state = min((d["state"] for d in disks), key=order.index)
+    pcts = [d["percent"] for d in disks if d["percent"] is not None]
+    out = {"state": state, "percent": min(pcts) if pcts else None}
+    for key in ("started", "completed"):
+        vals = [d[key] for d in disks if d.get(key)]
+        if vals:
+            out[key] = vals[0]
+    return out
+
+
+def pool_trim(host, pool, timeout=None):
+    st = host.run(f"zpool status -t {q(pool)}", timeout=timeout).stdout
+    props = host.run(f"zpool get -H -o property,value autotrim,org.debian:periodic-trim {q(pool)}",
+                     timeout=timeout).stdout
+    p = dict(line.split("\t", 1) for line in props.strip().splitlines() if "\t" in line)
+    disks = parse_trim(st)
+    out = summarize_trim(disks)
+    out.update(pool=pool, autotrim=p.get("autotrim", ""), periodic=p.get("org.debian:periodic-trim", "-"),
+               disks=disks, checked=now_iso())
+    return out
+
+
+def save_remote_trim(R, pool):
+    """Read the target's TRIM state and keep it for the time the target is off."""
+    data = pool_trim(R, pool, timeout=8)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(TRIM_CACHE + ".tmp", "w") as f:
+        json.dump(data, f)
+    os.replace(TRIM_CACHE + ".tmp", TRIM_CACHE)
+    return data
+
+
+def trim_status(cfg, remote_online):
+    res = {}
+    try:
+        res["local"] = dict(pool_trim(LOCAL, cfg["LOCAL_POOL"], timeout=10), host=NODE, online=True)
+    except (CmdError, subprocess.TimeoutExpired, ValueError) as e:
+        res["local"] = {"host": NODE, "state": "unknown", "error": str(e)[:200]}
+    cached = load_json(TRIM_CACHE) or {}
+    age = now() - (parse_iso(cached.get("checked")) or now() - dt.timedelta(days=1))
+    remote = None
+    if remote_online and cfg["REMOTE"] and (age.total_seconds() > TRIM_CACHE_SECONDS or
+                                           cached.get("state") == "trimming" and age.total_seconds() > 60):
+        try:
+            R = Remote(cfg)
+            remote = save_remote_trim(R, cfg["REMOTE_POOL"])
+        except (CmdError, subprocess.TimeoutExpired, ValueError, OSError):
+            remote = None
+    remote = remote or cached or {"state": "unknown"}
+    res["remote"] = dict(remote, host=cfg["REMOTE_NAME"], online=bool(remote_online))
+    return res
 
 
 def zfs_storages():
@@ -1032,6 +1115,11 @@ def wait_for_remote(ctx):
 
 def shutdown_remote(ctx):
     R = ctx.remote
+    try:
+        t = save_remote_trim(R, ctx.cfg["REMOTE_POOL"])
+        LOG(f"TRIM on {R.name}: {t['state']}" + (f", {t['percent']} %" if t.get("percent") is not None else ""))
+    except (CmdError, subprocess.TimeoutExpired, ValueError, OSError) as e:
+        LOG(f"TRIM state of {R.name} not read: {e}")
     LOG(f"Shutting down {R.name} …")
     ctx.status.set(code="shutdown", message=f"Shutting down {R.name}")
     R.run("systemctl --no-block poweroff", check=False, timeout=30)
@@ -1187,6 +1275,7 @@ def cmd_status(cfg, args):
         if state in ("error", "none"):
             failed_vms.append(vmid)
     remote = Remote(cfg)
+    online = remote.port_open(1.0)
     out = {
         "state": STATE_TEXT.get(code, code).format(remote=cfg["REMOTE_NAME"]),
         "code": code,
@@ -1196,7 +1285,8 @@ def cmd_status(cfg, args):
         "last_result": st.get("last_result"),
         "last_success": st.get("last_success"),
         "last_finished": st.get("last_finished"),
-        "remote": {"name": cfg["REMOTE_NAME"], "host": cfg["REMOTE"], "online": remote.port_open(1.0)},
+        "remote": {"name": cfg["REMOTE_NAME"], "host": cfg["REMOTE"], "online": online},
+        "trim": trim_status(cfg, online),
         "vms": vms,
         "stale_vms": stale_vms,
         "failed_vms": failed_vms,

@@ -126,6 +126,24 @@ class PureTests(unittest.TestCase):
         self.assertEqual(zm.remote_dataset({"LOCAL_POOL": "a", "REMOTE_POOL": "b"}, "a/vm-1"), "b/vm-1")
 
 
+    def test_parse_trim(self):
+        st = """\tzfs_pool        ONLINE 0 0 0
+\t  mirror-0      ONLINE 0 0 0
+\t    ata-A       ONLINE 0 0 0  (21% trimmed, started at Fri Dec 18 19:55:03 2026)
+\t    ata-B       ONLINE 0 0 0  (9% trimmed, suspended, started at Fri Dec 18 19:55:03 2026)
+\t    ata-C       ONLINE 0 0 0  (100% trimmed, completed at Sat Dec 19 02:00:00 2026)
+\t    ata-D       ONLINE 0 0 0  (untrimmed)
+"""
+        d = zm.parse_trim(st)
+        self.assertEqual([x["state"] for x in d], ["trimming", "suspended", "completed", "untrimmed"])
+        self.assertEqual([x["percent"] for x in d], [21, 9, 100, 0])
+        self.assertEqual(d[2]["completed"], "Sat Dec 19 02:00:00 2026")
+        s1 = zm.summarize_trim(d[:2])
+        self.assertEqual((s1["state"], s1["percent"]), ("trimming", 9))
+        s2 = zm.summarize_trim([d[2]])
+        self.assertEqual((s2["state"], s2["percent"], s2["completed"]), ("completed", 100, "Sat Dec 19 02:00:00 2026"))
+        self.assertEqual(zm.summarize_trim([])["state"], "unknown")
+
     def test_byte_buffer_order_and_limit(self):
         import threading
         buf = zm.ByteBuffer(64 * 1024)
