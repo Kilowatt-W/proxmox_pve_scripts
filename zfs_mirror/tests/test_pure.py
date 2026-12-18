@@ -144,6 +144,16 @@ class PureTests(unittest.TestCase):
         self.assertEqual((s2["state"], s2["percent"], s2["completed"]), ("completed", 100, "Sat Dec 19 02:00:00 2026"))
         self.assertEqual(zm.summarize_trim([])["state"], "unknown")
 
+    def test_parse_volumes(self):
+        txt = ("zfs_pool\t-\t0\t100\t50\t0\n"
+               "zfs_pool/vm-100-disk-0\t1000\t-\t700\t600\t100\n"
+               "zfs_pool/subvol-200-disk-0\t-\t8000\t300\t300\t0\n")
+        v = zm.parse_volumes(txt)
+        self.assertEqual(v["zfs_pool/vm-100-disk-0"],
+                         {"provisioned": 1000, "used": 700, "referenced": 600, "snapshots": 100})
+        self.assertEqual(v["zfs_pool/subvol-200-disk-0"]["provisioned"], 8000)
+        self.assertEqual(v["zfs_pool"]["provisioned"], 0)
+
     def test_byte_buffer_order_and_limit(self):
         import threading
         buf = zm.ByteBuffer(64 * 1024)

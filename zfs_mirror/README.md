@@ -74,10 +74,15 @@ Buffer: `BUFFER_MB` (default 256, 0 = off) or `--buffer MiB`. A reader thread fi
 it from `zfs send` so reading goes on while the target briefly stalls on writes; the
 peak fill is logged. On a link that is already saturated it makes no difference.
 
+Space: `zfs-mirror status` reports per guest the provisioned size, the space used on
+the source (including snapshots), the part used by snapshots and the space the
+replica uses on the target, plus size, allocation, free space, fragmentation and
+health of both pools.
+
 TRIM: `zfs-mirror status` also reports the TRIM state of both pools (`zpool status -t`,
-`autotrim`, Debian's `org.debian:periodic-trim`). The target is read while it is
-online (at most every 5 minutes, every minute while a TRIM runs) and just before it
-is shut down; while it is off, the last known state is shown. Note that Debian's
+`autotrim`, Debian's `org.debian:periodic-trim`). The target (TRIM, pool and replica sizes) is read
+while it is online (at most every 5 minutes, every minute while a TRIM runs) and just
+before it is shut down; while it is off, the last known state is shown. Note that Debian's
 monthly TRIM job only trims NVMe pools unless `org.debian:periodic-trim=enable` is
 set, so SATA SSD pools are often never trimmed. For a target that is usually off,
 `zpool set autotrim=on <pool>` is the better choice.
@@ -117,6 +122,7 @@ reload `command_line` and `template` (or restart Home Assistant). Entities:
 | `sensor.zfs_mirror_vm_<id>` | last successful mirror per guest |
 | `binary_sensor.zfs_mirror_problem` | error, abort or stale mirror |
 | `sensor.zfs_trim_source`, `sensor.zfs_trim_target` | TRIM progress of both pools in %; attributes state, autotrim, periodic trim |
+| `sensor.zfs_pool_source`, `sensor.zfs_pool_target` | pool capacity in %; attributes size, allocated, free, fragmentation, health |
 
 To power the target from Home Assistant, a script can switch on its plug and then
 `switch.zfs_mirror_run`; with `SHUTDOWN=always` the target powers off after the run.

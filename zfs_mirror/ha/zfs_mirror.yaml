@@ -26,6 +26,7 @@ command_line:
         - failed_vms
         - problem
         - trim
+        - pools
         - version
   - switch:
       name: ZFS mirror run
@@ -84,6 +85,10 @@ template:
           size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
           duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('seconds') }}"
           age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('age_hours') }}"
+          provisioned_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('size') or {}).get('provisioned') or 0) / 1073741824) | round(1) }}"
+          used_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('size') or {}).get('used') or 0) / 1073741824) | round(1) }}"
+          snapshots_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('size') or {}).get('snapshots') or 0) / 1073741824) | round(1) }}"
+          target_used_gib: "{{ ((((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('size') or {}).get('remote_used')) or 0) / 1073741824) | round(1) }}"
       - name: ZFS mirror VM 101
         unique_id: zfs_mirror_vm_101
         device_class: timestamp
@@ -98,6 +103,10 @@ template:
           size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
           duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('seconds') }}"
           age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('age_hours') }}"
+          provisioned_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('size') or {}).get('provisioned') or 0) / 1073741824) | round(1) }}"
+          used_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('size') or {}).get('used') or 0) / 1073741824) | round(1) }}"
+          snapshots_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('size') or {}).get('snapshots') or 0) / 1073741824) | round(1) }}"
+          target_used_gib: "{{ ((((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('size') or {}).get('remote_used')) or 0) / 1073741824) | round(1) }}"
       - name: ZFS mirror VM 102
         unique_id: zfs_mirror_vm_102
         device_class: timestamp
@@ -112,6 +121,10 @@ template:
           size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
           duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('seconds') }}"
           age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('age_hours') }}"
+          provisioned_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('size') or {}).get('provisioned') or 0) / 1073741824) | round(1) }}"
+          used_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('size') or {}).get('used') or 0) / 1073741824) | round(1) }}"
+          snapshots_gib: "{{ (((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('size') or {}).get('snapshots') or 0) / 1073741824) | round(1) }}"
+          target_used_gib: "{{ ((((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('size') or {}).get('remote_used')) or 0) / 1073741824) | round(1) }}"
       - name: ZFS TRIM source
         unique_id: zfs_mirror_trim_local
         unit_of_measurement: "%"
@@ -142,6 +155,38 @@ template:
           periodic: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('periodic') }}"
           checked: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('checked') }}"
           online: "{{ ((state_attr('sensor.zfs_mirror', 'trim') or {}).get('remote') or {}).get('online') }}"
+      - name: ZFS pool source
+        unique_id: zfs_mirror_pool_local
+        unit_of_measurement: "%"
+        state_class: measurement
+        icon: mdi:database
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('cap') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('cap') is not none }}"
+        attributes:
+          host: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('host') }}"
+          pool: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('pool') }}"
+          size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('size') or 0) / 1073741824) | round(0) }}"
+          alloc_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('alloc') or 0) / 1073741824) | round(0) }}"
+          free_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('free') or 0) / 1073741824) | round(0) }}"
+          fragmentation: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('frag') }}"
+          health: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('health') }}"
+          checked: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('local') or {}).get('checked') }}"
+      - name: ZFS pool target
+        unique_id: zfs_mirror_pool_remote
+        unit_of_measurement: "%"
+        state_class: measurement
+        icon: mdi:database
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('cap') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('cap') is not none }}"
+        attributes:
+          host: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('host') }}"
+          pool: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('pool') }}"
+          size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('size') or 0) / 1073741824) | round(0) }}"
+          alloc_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('alloc') or 0) / 1073741824) | round(0) }}"
+          free_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('free') or 0) / 1073741824) | round(0) }}"
+          fragmentation: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('frag') }}"
+          health: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('health') }}"
+          checked: "{{ ((state_attr('sensor.zfs_mirror', 'pools') or {}).get('remote') or {}).get('checked') }}"
   - binary_sensor:
       - name: ZFS mirror problem
         unique_id: zfs_mirror_problem

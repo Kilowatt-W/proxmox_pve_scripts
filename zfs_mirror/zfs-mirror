@@ -32,13 +32,13 @@ import tempfile
 import threading
 import time
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 CONF_PATH = "/etc/zfs-mirror.conf"
 STATE_DIR = "/var/lib/zfs-mirror"
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")
 REQUEST_FILE = os.path.join(STATE_DIR, "request.json")
-TRIM_CACHE = os.path.join(STATE_DIR, "trim-remote.json")
-TRIM_CACHE_SECONDS = 300
+REMOTE_CACHE = os.path.join(STATE_DIR, "remote-state.json")
+REMOTE_CACHE_SECONDS = 300
 LOG_DIR = "/var/log/zfs-mirror"
 LOCK_FILE = "/run/zfs-mirror.lock"
 SERVICE = "zfs-mirror.service"
@@ -353,34 +353,84 @@ def pool_trim(host, pool, timeout=None):
     return out
 
 
-def save_remote_trim(R, pool):
-    """Read the target's TRIM state and keep it for the time the target is off."""
-    data = pool_trim(R, pool, timeout=8)
+def pool_usage(host, pool, timeout=None):
+    """Size, allocation, free space, capacity, fragmentation and health of a pool."""
+    line = host.run(f"zpool list -H -p -o size,alloc,free,cap,frag,health {q(pool)}", timeout=timeout).stdout.strip()
+    size, alloc, free, cap, frag, health = line.split("\t")
+    num = lambda x: int(x) if x.isdigit() else None
+    return {"pool": pool, "size": num(size), "alloc": num(alloc), "free": num(free),
+            "cap": num(cap), "frag": num(frag), "health": health}
+
+
+def parse_volumes(text):
+    """`zfs list -H -p -o name,volsize,refquota,used,referenced,usedbysnapshots` -> {name: {...}}."""
+    num = lambda x: int(x) if x.isdigit() else 0
+    out = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 6:
+            continue
+        name, volsize, refquota, used, refer, snap = parts
+        out[name] = {"provisioned": num(volsize) or num(refquota), "used": num(used),
+                     "referenced": num(refer), "snapshots": num(snap)}
+    return out
+
+
+def pool_volumes(host, pool, timeout=None):
+    return parse_volumes(host.run(
+        f"zfs list -H -p -o name,volsize,refquota,used,referenced,usedbysnapshots -t volume,filesystem -r {q(pool)}",
+        timeout=timeout).stdout)
+
+
+def host_state(host, pool, timeout=None):
+    return {"trim": pool_trim(host, pool, timeout), "pool": pool_usage(host, pool, timeout),
+            "volumes": pool_volumes(host, pool, timeout), "checked": now_iso()}
+
+
+def save_remote_state(R, pool):
+    """Read the target's TRIM state, pool usage and volumes and keep them while the target is off."""
+    data = host_state(R, pool, timeout=8)
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(TRIM_CACHE + ".tmp", "w") as f:
+    with open(REMOTE_CACHE + ".tmp", "w") as f:
         json.dump(data, f)
-    os.replace(TRIM_CACHE + ".tmp", TRIM_CACHE)
+    os.replace(REMOTE_CACHE + ".tmp", REMOTE_CACHE)
     return data
 
 
-def trim_status(cfg, remote_online):
-    res = {}
-    try:
-        res["local"] = dict(pool_trim(LOCAL, cfg["LOCAL_POOL"], timeout=10), host=NODE, online=True)
-    except (CmdError, subprocess.TimeoutExpired, ValueError) as e:
-        res["local"] = {"host": NODE, "state": "unknown", "error": str(e)[:200]}
-    cached = load_json(TRIM_CACHE) or {}
-    age = now() - (parse_iso(cached.get("checked")) or now() - dt.timedelta(days=1))
-    remote = None
-    if remote_online and cfg["REMOTE"] and (age.total_seconds() > TRIM_CACHE_SECONDS or
-                                           cached.get("state") == "trimming" and age.total_seconds() > 60):
+def remote_state(cfg, remote_online):
+    """Fresh state of the target while it is online, otherwise the last saved one."""
+    cached = load_json(REMOTE_CACHE) or {}
+    age = (now() - (parse_iso(cached.get("checked")) or now() - dt.timedelta(days=1))).total_seconds()
+    trimming = (cached.get("trim") or {}).get("state") == "trimming"
+    if remote_online and cfg["REMOTE"] and (age > REMOTE_CACHE_SECONDS or trimming and age > 60):
         try:
-            R = Remote(cfg)
-            remote = save_remote_trim(R, cfg["REMOTE_POOL"])
+            return save_remote_state(Remote(cfg), cfg["REMOTE_POOL"])
         except (CmdError, subprocess.TimeoutExpired, ValueError, OSError):
-            remote = None
-    remote = remote or cached or {"state": "unknown"}
-    res["remote"] = dict(remote, host=cfg["REMOTE_NAME"], online=bool(remote_online))
+            pass
+    return cached
+
+
+def guest_sizes(cfg, vmids, local_vols, remote_vols):
+    """Space per guest: provisioned, used on the source (incl. snapshots), used by the replica."""
+    res = {}
+    for vmid in vmids:
+        try:
+            disks, _ = Guest(vmid).disks()
+        except (GuestError, OSError):
+            continue
+        tot = {"provisioned": 0, "used": 0, "referenced": 0, "snapshots": 0}
+        rused, rknown = 0, bool(remote_vols)
+        for _, ds in disks:
+            v = local_vols.get(ds, {})
+            for k in tot:
+                tot[k] += v.get(k, 0)
+            r = remote_vols.get(remote_dataset(cfg, ds))
+            if r is None:
+                rknown = False
+            else:
+                rused += r["used"]
+        tot["remote_used"] = rused if rknown else None
+        res[vmid] = tot
     return res
 
 
@@ -1116,7 +1166,7 @@ def wait_for_remote(ctx):
 def shutdown_remote(ctx):
     R = ctx.remote
     try:
-        t = save_remote_trim(R, ctx.cfg["REMOTE_POOL"])
+        t = save_remote_state(R, ctx.cfg["REMOTE_POOL"])["trim"]
         LOG(f"TRIM on {R.name}: {t['state']}" + (f", {t['percent']} %" if t.get("percent") is not None else ""))
     except (CmdError, subprocess.TimeoutExpired, ValueError, OSError) as e:
         LOG(f"TRIM state of {R.name} not read: {e}")
@@ -1276,6 +1326,22 @@ def cmd_status(cfg, args):
             failed_vms.append(vmid)
     remote = Remote(cfg)
     online = remote.port_open(1.0)
+    rstate = remote_state(cfg, online)
+    trim, pools, local_vols = {}, {}, {}
+    try:
+        trim["local"] = pool_trim(LOCAL, cfg["LOCAL_POOL"], timeout=10)
+        pools["local"] = pool_usage(LOCAL, cfg["LOCAL_POOL"], timeout=10)
+        local_vols = pool_volumes(LOCAL, cfg["LOCAL_POOL"], timeout=10)
+    except (CmdError, subprocess.TimeoutExpired, ValueError) as e:
+        trim.setdefault("local", {"state": "unknown", "error": str(e)[:200]})
+        pools.setdefault("local", {"error": str(e)[:200]})
+    trim["remote"] = rstate.get("trim") or {"state": "unknown"}
+    pools["remote"] = rstate.get("pool") or {}
+    for side, host, on in (("local", NODE, True), ("remote", cfg["REMOTE_NAME"], online)):
+        trim[side] = dict(trim[side], host=host, online=on)
+        pools[side] = dict(pools[side], host=host, online=on, checked=rstate.get("checked") if side == "remote" else now_iso())
+    for vmid, size in guest_sizes(cfg, list(vms), local_vols, rstate.get("volumes") or {}).items():
+        vms[vmid]["size"] = size
     out = {
         "state": STATE_TEXT.get(code, code).format(remote=cfg["REMOTE_NAME"]),
         "code": code,
@@ -1286,7 +1352,8 @@ def cmd_status(cfg, args):
         "last_success": st.get("last_success"),
         "last_finished": st.get("last_finished"),
         "remote": {"name": cfg["REMOTE_NAME"], "host": cfg["REMOTE"], "online": online},
-        "trim": trim_status(cfg, online),
+        "trim": trim,
+        "pools": pools,
         "vms": vms,
         "stale_vms": stale_vms,
         "failed_vms": failed_vms,

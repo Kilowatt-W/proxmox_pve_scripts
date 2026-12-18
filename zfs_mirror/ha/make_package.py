@@ -51,6 +51,7 @@ command_line:
         - failed_vms
         - problem
         - trim
+        - pools
         - version
   - switch:
       name: ZFS mirror run
@@ -112,6 +113,10 @@ for vmid in a.vmids:
           size_gib: "{{{{ (({v}.get('bytes') or 0) / 1073741824) | round(2) }}}}"
           duration_s: "{{{{ {v}.get('seconds') }}}}"
           age_h: "{{{{ {v}.get('age_hours') }}}}"
+          provisioned_gib: "{{{{ ((({v}.get('size') or {{}}).get('provisioned') or 0) / 1073741824) | round(1) }}}}"
+          used_gib: "{{{{ ((({v}.get('size') or {{}}).get('used') or 0) / 1073741824) | round(1) }}}}"
+          snapshots_gib: "{{{{ ((({v}.get('size') or {{}}).get('snapshots') or 0) / 1073741824) | round(1) }}}}"
+          target_used_gib: "{{{{ (((({v}.get('size') or {{}}).get('remote_used')) or 0) / 1073741824) | round(1) }}}}"
 """
 for side, label in (("local", "source"), ("remote", "target")):
     t = f"((state_attr('{S}', 'trim') or {{}}).get('{side}') or {{}})"
@@ -130,6 +135,25 @@ for side, label in (("local", "source"), ("remote", "target")):
           periodic: "{{{{ {t}.get('periodic') }}}}"
           checked: "{{{{ {t}.get('checked') }}}}"
           online: "{{{{ {t}.get('online') }}}}"
+"""
+for side, label in (("local", "source"), ("remote", "target")):
+    pl = f"((state_attr('{S}', 'pools') or {{}}).get('{side}') or {{}})"
+    out += f"""      - name: ZFS pool {label}
+        unique_id: zfs_mirror_pool_{side}
+        unit_of_measurement: "%"
+        state_class: measurement
+        icon: mdi:database
+        state: "{{{{ {pl}.get('cap') }}}}"
+        availability: "{{{{ {pl}.get('cap') is not none }}}}"
+        attributes:
+          host: "{{{{ {pl}.get('host') }}}}"
+          pool: "{{{{ {pl}.get('pool') }}}}"
+          size_gib: "{{{{ (({pl}.get('size') or 0) / 1073741824) | round(0) }}}}"
+          alloc_gib: "{{{{ (({pl}.get('alloc') or 0) / 1073741824) | round(0) }}}}"
+          free_gib: "{{{{ (({pl}.get('free') or 0) / 1073741824) | round(0) }}}}"
+          fragmentation: "{{{{ {pl}.get('frag') }}}}"
+          health: "{{{{ {pl}.get('health') }}}}"
+          checked: "{{{{ {pl}.get('checked') }}}}"
 """
 out += f"""  - binary_sensor:
       - name: ZFS mirror problem
