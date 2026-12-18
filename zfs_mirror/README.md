@@ -1,0 +1,119 @@
+# zfs-mirror
+
+Mirrors Proxmox VE guests (VMs and containers) from one PVE host to a second,
+standalone PVE host with `zfs send | zfs receive`. It shows the state in Proxmox
+(tags and notes) and optionally in Home Assistant, and can shut the target host
+down after the run, so the second host only runs while it is being updated.
+
+Successor of `zfs_replicate.sh` 2.8. Pure Python 3, no extra packages; runs on the
+source host and talks to the target over SSH.
+
+## How a run works
+
+1. Wait up to `WAIT_TIMEOUT` until the target answers on SSH and its pool is
+   imported (optionally sending Wake-on-LAN). Anything else can switch it on, for
+   example a smart plug in Home Assistant.
+2. Per guest: snapshot `replicate-YYYYmmdd-HHMMSS` with `qm snapshot` / `pct snapshot`
+   (all disks at once), then per disk an incremental stream from the newest snapshot
+   that **both** sides have (same GUID). Without a common base, or with `--full`,
+   a full stream.
+3. After success: copy the guest config to the target (without snapshot sections,
+   `onboot: 0`, tag `replica`) and delete old snapshots beyond `RETENTION` (source)
+   and `REMOTE_RETENTION` (target).
+4. Shut the target down (`SHUTDOWN=always|if-woken|never`).
+
+## Safety
+
+- A replica that is running on the target, or that changed since its last snapshot
+  (`written` > 1 MiB, e.g. after a failover), is **not** overwritten unless you pass `--force`.
+- A VMID that belongs to a different machine on the target (different name, no
+  `replica` tag) is left alone.
+- Interrupted transfers are received with `zfs receive -s` and resumed on the next run.
+- If a disk of a guest fails, its config is not copied and its snapshots stay.
+- After an error or an abort the target stays on (`SHUTDOWN_ON_ERROR=no`).
+- Only snapshots named `replicate-…` (and `mirror-…` from older scripts) are ever
+  deleted; your own snapshots are never touched.
+
+## Install
+
+On the source host, from a checkout of this directory:
+
+```
+bash install.sh
+```
+
+This installs `/opt/zfs-mirror/zfs-mirror` (and a link in `/usr/local/sbin`), the
+systemd units, an hourly timer that refreshes tags and notes, and the tag colors.
+On first install it creates `/etc/zfs-mirror.conf`; later installs keep it and only
+update `/opt/zfs-mirror/zfs-mirror.conf.example`.
+
+Then set at least `REMOTE` and `VMIDS` in `/etc/zfs-mirror.conf`. The source host
+needs root SSH access to the target with a key (`ssh root@<REMOTE>` must work
+without a password). Check the plan without changing anything:
+
+```
+zfs-mirror run --dry-run
+```
+
+## Commands
+
+```
+zfs-mirror run [--vm ID]… [--full] [--force] [--shutdown always|if-woken|never] [--buffer MiB] [--dry-run]
+zfs-mirror start [same options]   # run as a background service (zfs-mirror.service)
+zfs-mirror stop                   # abort the running service
+zfs-mirror status                 # state as JSON
+zfs-mirror refresh                # update tags and notes (timer, hourly)
+zfs-mirror cleanup [--yes] [--local-only|--remote-only]   # old replicate-/mirror- snapshots
+zfs-mirror setup-tags             # tag colors in the datacenter options
+```
+
+`start` returns at once, so it can be called from something with a short timeout
+such as a Home Assistant command.
+
+Buffer: `BUFFER_MB` (default 256, 0 = off) or `--buffer MiB`. A reader thread fills
+it from `zfs send` so reading goes on while the target briefly stalls on writes; the
+peak fill is logged. On a link that is already saturated it makes no difference.
+
+Settings: `/etc/zfs-mirror.conf` (template `zfs-mirror.conf`). Logs:
+`journalctl -u zfs-mirror` and `/var/log/zfs-mirror/run-*.log`. State:
+`/var/lib/zfs-mirror/status.json`.
+
+## What you see in Proxmox
+
+- Tags per guest on the source: `repl-ok` (green), `repl-running` (blue),
+  `repl-stale` (orange, older than `STALE_DAYS`), `repl-error` (red). Replicas on the
+  target carry `replica`.
+- Guest notes: one line `**ZFS mirror** → <target>: …` (replaced on each run, the
+  rest of the note stays).
+- Node notes of the source host: a section `## ZFS mirror → <target>` with a table
+  of all guests and the last run.
+
+## Home Assistant (optional)
+
+Generate a package and copy it to `/config/packages/`:
+
+```
+python3 ha/make_package.py --host pve-a.example.com --key /config/.ssh/id_rsa 100 101 102
+```
+
+The SSH key must be readable by Home Assistant and allowed on the source host. Then
+reload `command_line` and `template` (or restart Home Assistant). Entities:
+
+| Entity | Content |
+|---|---|
+| `sensor.zfs_mirror` | state (Idle, Waiting for …, Mirroring, Shutting down …, Error, Aborted), all data as attributes |
+| `switch.zfs_mirror_run` | on = start a run, off = abort it |
+| `sensor.zfs_mirror_progress` | percent; attributes guest, disk, rate, transferred, buffer fill |
+| `sensor.zfs_mirror_speed` | current transfer rate in Mbit/s (0 when idle) |
+| `sensor.zfs_mirror_last_success` | time of the last successful run |
+| `sensor.zfs_mirror_vm_<id>` | last successful mirror per guest |
+| `binary_sensor.zfs_mirror_problem` | error, abort or stale mirror |
+
+To power the target from Home Assistant, a script can switch on its plug and then
+`switch.zfs_mirror_run`; with `SHUTDOWN=always` the target powers off after the run.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests
+```

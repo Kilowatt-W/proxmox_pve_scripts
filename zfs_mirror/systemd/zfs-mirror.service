@@ -1,0 +1,12 @@
+[Unit]
+Description=zfs-mirror: mirror Proxmox guests to the second host
+After=network-online.target pve-cluster.service zfs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/zfs-mirror/zfs-mirror run --from-request
+TimeoutStartSec=infinity
+TimeoutStopSec=180
+KillMode=mixed
+Nice=10

@@ -1,0 +1,7 @@
+[Unit]
+Description=zfs-mirror: update tags and notes
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/zfs-mirror/zfs-mirror refresh --quiet

@@ -1,11 +1,15 @@
 # proxmox_pve_scripts
 Scripts to tune and replicate Proxmox PVE hosts
 
-# [zfs_replicate.sh](/zfs_replicate/)
+# [zfs-mirror](/zfs_mirror/)
 
-Replication of ZFS datasets belonging to a Proxmox VE guest (VM or LXC
-container) from a local Proxmox host to a remote Proxmox host.
-Script inspired by my colleague Patrick (#Striker2102) to replicate a VM or LXC to a second node.
+Mirrors Proxmox VE guests (VMs and LXC containers) from one host to a second,
+standalone Proxmox host with ZFS send/receive: incremental from the newest common
+snapshot, resumable, with the guest config copied so the replica can be started
+there. Shows the state as tags and notes in Proxmox and optionally in Home
+Assistant, can wait for the target to be switched on and shuts it down after the run.
+Successor of `zfs_replicate.sh`, which was inspired by my colleague Patrick
+(#Striker2102); the last version of it is in the git history.
 
 # [pve-backup and pve-restore scripts ](/pve-backup/)
 

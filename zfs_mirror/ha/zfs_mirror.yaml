@@ -1,0 +1,123 @@
+# zfs-mirror – Home Assistant package
+# generated with: make_package.py --host pve-a.example.com --key /config/.ssh/id_rsa --entity sensor.zfs_mirror 100 101 102
+# The state comes over SSH from the source host (zfs-mirror status). The switch
+# starts a run (on) or aborts it (off).
+
+command_line:
+  - sensor:
+      name: ZFS mirror
+      unique_id: zfs_mirror_status
+      icon: mdi:database-sync
+      command: "ssh -i /config/.ssh/id_rsa -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@pve-a.example.com /opt/zfs-mirror/zfs-mirror status"
+      command_timeout: 30
+      scan_interval: 30
+      value_template: "{{ value_json.state }}"
+      json_attributes:
+        - code
+        - message
+        - running
+        - run
+        - last_result
+        - last_success
+        - last_finished
+        - remote
+        - vms
+        - stale_vms
+        - failed_vms
+        - problem
+        - version
+  - switch:
+      name: ZFS mirror run
+      unique_id: zfs_mirror_run
+      icon: mdi:database-sync
+      command_on: "ssh -i /config/.ssh/id_rsa -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@pve-a.example.com /opt/zfs-mirror/zfs-mirror start"
+      command_off: "ssh -i /config/.ssh/id_rsa -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@pve-a.example.com /opt/zfs-mirror/zfs-mirror stop"
+      command_state: "ssh -i /config/.ssh/id_rsa -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@pve-a.example.com 'systemctl is-active zfs-mirror.service || true'"
+      value_template: "{{ value in ['active', 'activating'] }}"
+      command_timeout: 30
+      scan_interval: 30
+
+template:
+  - sensor:
+      - name: ZFS mirror last success
+        unique_id: zfs_mirror_last_success
+        device_class: timestamp
+        icon: mdi:database-check
+        state: "{{ state_attr('sensor.zfs_mirror', 'last_success') }}"
+        availability: "{{ state_attr('sensor.zfs_mirror', 'last_success') is not none }}"
+      - name: ZFS mirror progress
+        unique_id: zfs_mirror_progress
+        unit_of_measurement: "%"
+        icon: mdi:progress-upload
+        state: "{{ (state_attr('sensor.zfs_mirror', 'run') or {}).get('percent', 0) }}"
+        availability: "{{ state_attr('sensor.zfs_mirror', 'run') is not none }}"
+        attributes:
+          guest: "{{ (state_attr('sensor.zfs_mirror', 'run') or {}).get('vm') }}"
+          disk: "{{ (state_attr('sensor.zfs_mirror', 'run') or {}).get('disk') }}"
+          rate_mib_s: "{{ (((state_attr('sensor.zfs_mirror', 'run') or {}).get('rate') or 0) / 1048576) | round(1) }}"
+          transferred_gib: "{{ (((state_attr('sensor.zfs_mirror', 'run') or {}).get('bytes_done') or 0) / 1073741824) | round(2) }}"
+          estimated_gib: "{{ (((state_attr('sensor.zfs_mirror', 'run') or {}).get('bytes_total') or 0) / 1073741824) | round(2) }}"
+          buffer_mib: "{{ (((state_attr('sensor.zfs_mirror', 'run') or {}).get('buffered') or 0) / 1048576) | round(0) }}"
+      - name: ZFS mirror speed
+        unique_id: zfs_mirror_rate
+        device_class: data_rate
+        state_class: measurement
+        unit_of_measurement: "Mbit/s"
+        icon: mdi:speedometer
+        state: >-
+          {% if is_state_attr('sensor.zfs_mirror', 'code', 'running') %}
+            {{ (((state_attr('sensor.zfs_mirror', 'run') or {}).get('rate') or 0) * 8 / 1000000) | round(1) }}
+          {% else %}0{% endif %}
+        availability: "{{ has_value('sensor.zfs_mirror') }}"
+      - name: ZFS mirror VM 100
+        unique_id: zfs_mirror_vm_100
+        device_class: timestamp
+        icon: mdi:server
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('last_success') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('last_success') is not none }}"
+        attributes:
+          guest: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('name') }}"
+          state: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('state') }}"
+          error: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('error') }}"
+          kind: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('kind') }}"
+          size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
+          duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('seconds') }}"
+          age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('100') or {}).get('age_hours') }}"
+      - name: ZFS mirror VM 101
+        unique_id: zfs_mirror_vm_101
+        device_class: timestamp
+        icon: mdi:server
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('last_success') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('last_success') is not none }}"
+        attributes:
+          guest: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('name') }}"
+          state: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('state') }}"
+          error: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('error') }}"
+          kind: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('kind') }}"
+          size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
+          duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('seconds') }}"
+          age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('101') or {}).get('age_hours') }}"
+      - name: ZFS mirror VM 102
+        unique_id: zfs_mirror_vm_102
+        device_class: timestamp
+        icon: mdi:server
+        state: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('last_success') }}"
+        availability: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('last_success') is not none }}"
+        attributes:
+          guest: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('name') }}"
+          state: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('state') }}"
+          error: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('error') }}"
+          kind: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('kind') }}"
+          size_gib: "{{ ((((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('bytes') or 0) / 1073741824) | round(2) }}"
+          duration_s: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('seconds') }}"
+          age_h: "{{ ((state_attr('sensor.zfs_mirror', 'vms') or {}).get('102') or {}).get('age_hours') }}"
+  - binary_sensor:
+      - name: ZFS mirror problem
+        unique_id: zfs_mirror_problem
+        device_class: problem
+        icon: mdi:database-alert
+        state: "{{ state_attr('sensor.zfs_mirror', 'problem') | default(false, true) }}"
+        attributes:
+          stale: "{{ state_attr('sensor.zfs_mirror', 'stale_vms') }}"
+          failed: "{{ state_attr('sensor.zfs_mirror', 'failed_vms') }}"
+          message: "{{ state_attr('sensor.zfs_mirror', 'message') }}"

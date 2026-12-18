@@ -1,0 +1,1372 @@
+#!/usr/bin/env python3
+"""zfs-mirror - mirrors Proxmox guests to a second PVE host with ZFS send/receive.
+
+Successor of zfs_replicate.sh (v2.8). Runs on the source host, writes its state
+to /var/lib/zfs-mirror/status.json and shows it in Proxmox (tags, notes) and
+through `zfs-mirror status` (JSON, e.g. for Home Assistant).
+
+Commands:
+  run         mirror now (waits for the target host, shuts it down afterwards)
+  start       start a run as a systemd service in the background
+  stop        abort the running service
+  status      print the state as JSON
+  refresh     update tags and notes (mark stale mirrors)
+  cleanup     list old replicate-/mirror- snapshots, delete them with --yes
+  setup-tags  set the tag colors in the datacenter options
+"""
+
+import argparse
+import collections
+import datetime as dt
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+VERSION = "3.2.0"
+CONF_PATH = "/etc/zfs-mirror.conf"
+STATE_DIR = "/var/lib/zfs-mirror"
+STATUS_FILE = os.path.join(STATE_DIR, "status.json")
+REQUEST_FILE = os.path.join(STATE_DIR, "request.json")
+LOG_DIR = "/var/log/zfs-mirror"
+LOCK_FILE = "/run/zfs-mirror.lock"
+SERVICE = "zfs-mirror.service"
+
+SNAP_PREFIX = "replicate-"
+OLD_PREFIXES = ("replicate-", "mirror-")
+NOTE_MARKER = "**ZFS mirror**"
+NODE_HEADING = "## ZFS mirror"
+# Markers written by versions before 3.2 (German), still recognized and replaced
+LEGACY_NOTE_MARKERS = ("**ZFS-Spiegelung**",)
+LEGACY_NODE_HEADINGS = ("## ZFS-Spiegelung",)
+NODE_END = "<sub>zfs-mirror"
+TAG_OK, TAG_ERROR, TAG_STALE, TAG_RUNNING = "repl-ok", "repl-error", "repl-stale", "repl-running"
+REPLICA_TAG = "replica"
+TAG_COLORS = {
+    TAG_OK: "2e7d32:ffffff",
+    TAG_ERROR: "c62828:ffffff",
+    TAG_STALE: "ef6c00:ffffff",
+    TAG_RUNNING: "1565c0:ffffff",
+    REPLICA_TAG: "6a1b9a:ffffff",
+}
+# Bytes a replica may have changed since its last snapshot before the mirror
+# refuses to overwrite it (protects a replica that was started after a failover).
+WRITTEN_TOLERANCE = 1 << 20
+
+STATE_TEXT = {
+    "idle": "Idle",
+    "starting": "Starting",
+    "waiting": "Waiting for {remote}",
+    "running": "Mirroring",
+    "shutdown": "Shutting down {remote}",
+    "error": "Error",
+    "aborted": "Aborted",
+}
+ACTIVE_CODES = ("starting", "waiting", "running", "shutdown")
+
+DEFAULTS = {
+    "REMOTE": "",
+    "REMOTE_NAME": "",
+    "REMOTE_PORT": "22",
+    "LOCAL_POOL": "zfs_pool",
+    "REMOTE_POOL": "zfs_pool",
+    "VMIDS": "",
+    "RETENTION": "2",
+    "REMOTE_RETENTION": "5",
+    "SHUTDOWN": "always",
+    "SHUTDOWN_ON_ERROR": "no",
+    "WAIT_TIMEOUT": "900",
+    "WAKE_MAC": "",
+    "STALE_DAYS": "8",
+    "SEND_FLAGS": "",
+    "LOG_KEEP": "30",
+    "BUFFER_MB": "256",
+}
+
+NODE = socket.gethostname().split(".")[0]
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+class CmdError(Exception):
+    pass
+
+
+class GuestError(Exception):
+    pass
+
+
+class Aborted(Exception):
+    pass
+
+
+def q(s):
+    return shlex.quote(str(s))
+
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def now_iso():
+    return now().isoformat(timespec="seconds")
+
+
+def parse_iso(s):
+    try:
+        return dt.datetime.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+def fmt_time(s):
+    t = parse_iso(s) if isinstance(s, str) else s
+    return t.strftime("%Y-%m-%d %H:%M") if t else "–"
+
+
+def fmt_bytes(b):
+    b = float(b or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if b < 1024 or unit == "TiB":
+            return f"{b:.0f} {unit}" if unit == "B" else f"{b:.1f} {unit}"
+        b /= 1024
+    return ""
+
+
+def fmt_dur(sec):
+    sec = int(sec or 0)
+    h, rest = divmod(sec, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def kind_text(kind):
+    return {"inc": "incremental", "full": "full", "resume": "resumed"}.get(kind, kind or "–")
+
+
+def run(cmd, check=True, input=None, timeout=None):
+    p = subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        shown = " ".join(q(c) for c in cmd)
+        if len(shown) > 200:
+            shown = shown[:200] + "…"
+        raise CmdError(f"{shown} -> {p.returncode}: {(p.stderr or p.stdout).strip()}")
+    return p
+
+
+def load_config(path=CONF_PATH):
+    cfg = dict(DEFAULTS)
+    if os.path.exists(path):
+        with open(path) as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                cfg[key.strip()] = " ".join(shlex.split(val, comments=True))
+    cfg["REMOTE_NAME"] = cfg["REMOTE_NAME"] or cfg["REMOTE"] or "target"
+    return cfg
+
+
+def vmid_list(cfg):
+    return [v for v in re.split(r"[\s,;]+", cfg.get("VMIDS", "")) if v]
+
+
+class Log:
+    def __init__(self):
+        self.fh = None
+        self.path = None
+        self.quiet = False
+
+    def open_file(self, keep):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        self.path = os.path.join(LOG_DIR, now().strftime("run-%Y%m%d-%H%M%S.log"))
+        self.fh = open(self.path, "a")
+        old = sorted(glob.glob(os.path.join(LOG_DIR, "run-*.log")))
+        for f in old[:-max(1, keep)]:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+    def __call__(self, msg):
+        line = f"{now().strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+        if not self.quiet:
+            print(line, flush=True)
+        if self.fh:
+            self.fh.write(line + "\n")
+            self.fh.flush()
+
+
+LOG = Log()
+
+
+# --------------------------------------------------------------------------
+# Hosts
+# --------------------------------------------------------------------------
+
+class Local:
+    name = NODE
+
+    def run(self, cmd, check=True, input=None, timeout=None):
+        return run(["sh", "-c", cmd], check, input, timeout)
+
+
+class Remote:
+    def __init__(self, cfg):
+        self.host = cfg["REMOTE"]
+        self.name = cfg["REMOTE_NAME"]
+        self.port = int(cfg["REMOTE_PORT"])
+        self.opts = [
+            "-p", str(self.port),
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=8",
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=/run/zfs-mirror-ssh-%C",
+            "-o", "ControlPersist=120",
+        ]
+        self.base = ["ssh"] + self.opts + [f"root@{self.host}"]
+
+    def run(self, cmd, check=True, input=None, timeout=300):
+        return run(self.base + [cmd], check, input, timeout)
+
+    def port_open(self, timeout=2.0):
+        try:
+            socket.create_connection((self.host, self.port), timeout).close()
+            return True
+        except OSError:
+            return False
+
+    def ready(self, pool):
+        if not self.port_open():
+            return False
+        try:
+            self.run(f"zpool list -H -o name {q(pool)} >/dev/null && test -d /etc/pve/qemu-server", timeout=30)
+            return True
+        except (CmdError, subprocess.TimeoutExpired):
+            return False
+
+    def close(self):
+        run(["ssh"] + self.opts + ["-O", "exit", f"root@{self.host}"], check=False, timeout=10)
+
+
+LOCAL = Local()
+
+
+# --------------------------------------------------------------------------
+# ZFS
+# --------------------------------------------------------------------------
+
+def ds_exists(host, ds):
+    return host.run(f"zfs list -H -o name {q(ds)}", check=False).returncode == 0
+
+
+def snaps(host, ds):
+    """Snapshots of a dataset as [(name, guid)], oldest first."""
+    p = host.run(f"zfs list -H -p -o name,guid -t snapshot -s createtxg -d 1 {q(ds)}", check=False)
+    if p.returncode != 0:
+        return []
+    out = []
+    for line in p.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and "@" in parts[0]:
+            out.append((parts[0].split("@", 1)[1], parts[1]))
+    return out
+
+
+def zget(host, ds, prop):
+    p = host.run(f"zfs get -H -p -o value {prop} {q(ds)}", check=False)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def estimate(send_args):
+    p = run(["zfs", "send", "-nvP"] + send_args, check=False)
+    for line in (p.stdout + p.stderr).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "size" and parts[1].isdigit():
+            return int(parts[1])
+    return 0
+
+
+def zfs_storages():
+    """storage ID -> pool path of all zfspool storages in /etc/pve/storage.cfg."""
+    res, cur = {}, None
+    with open("/etc/pve/storage.cfg") as f:
+        for line in f:
+            m = re.match(r"^(\S+):\s*(\S+)", line)
+            if m:
+                cur = (m.group(1), m.group(2))
+                continue
+            m = re.match(r"^\s+pool\s+(\S+)", line)
+            if m and cur and cur[0] == "zfspool":
+                res[cur[1]] = m.group(1)
+    return res
+
+
+def remote_dataset(cfg, ds):
+    lp, rp = cfg["LOCAL_POOL"], cfg["REMOTE_POOL"]
+    if lp == rp:
+        return ds
+    if ds == lp or ds.startswith(lp + "/"):
+        return rp + ds[len(lp):]
+    return ds
+
+
+# --------------------------------------------------------------------------
+# Guests
+# --------------------------------------------------------------------------
+
+def parse_tags(s):
+    return [t for t in re.split(r"[;,\s]+", s or "") if t]
+
+
+def config_main(text):
+    """Main part of a guest config, without snapshot sections."""
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("["):
+            break
+        lines.append(line)
+    return lines
+
+
+def config_sections(text):
+    return [s for s in re.findall(r"^\[([^\]]+)\]\s*$", text, re.M)
+            if s != "PENDING" and not s.startswith("special:")]
+
+
+def replica_config(text):
+    """Config for the replica: no snapshots, onboot 0, tag 'replica'."""
+    out, has_onboot, has_tags = [], False, False
+    for line in config_main(text):
+        if re.match(r"^(parent|lock):", line):
+            continue
+        if line.startswith("onboot:"):
+            out.append("onboot: 0")
+            has_onboot = True
+            continue
+        if line.startswith("tags:"):
+            tags = [t for t in parse_tags(line[5:]) if not t.startswith("repl-") and t != REPLICA_TAG]
+            out.append("tags: " + ";".join(tags + [REPLICA_TAG]))
+            has_tags = True
+            continue
+        out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    if not has_onboot:
+        out.append("onboot: 0")
+    if not has_tags:
+        out.append(f"tags: {REPLICA_TAG}")
+    return "\n".join(out) + "\n"
+
+
+def update_note(desc, line):
+    """Replace the status line in a note or append it."""
+    lines = (desc or "").split("\n")
+    for i, old in enumerate(lines):
+        if old.startswith((NOTE_MARKER,) + LEGACY_NOTE_MARKERS):
+            lines[i] = line
+            return "\n".join(lines)
+    text = (desc or "").rstrip("\n")
+    return f"{text}\n\n{line}" if text else line
+
+
+def update_node_section(desc, section):
+    """Replace the mirror section in the host's notes."""
+    lines = (desc or "").split("\n")
+    heads = (NODE_HEADING,) + LEGACY_NODE_HEADINGS
+    start = next((i for i, l in enumerate(lines) if l.startswith(heads)), None)
+    if start is not None:
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith(NODE_END)), len(lines) - 1)
+        before = "\n".join(lines[:start]).rstrip("\n")
+        after = "\n".join(lines[end + 1:]).strip("\n")
+        lines = [x for x in (before, after) if x]
+        lines = "\n\n".join(lines).split("\n") if lines else []
+    text = "\n".join(lines).rstrip("\n")
+    return f"{text}\n\n{section}" if text else section
+
+
+DISK_KEYS = {
+    "qemu": re.compile(r"^(scsi|sata|virtio|ide|efidisk|tpmstate)\d+$"),
+    "lxc": re.compile(r"^(rootfs|mp\d+)$"),
+}
+
+
+def parse_disks(kind, main_lines, storages):
+    """Return ([(key, dataset)], [errors]) from the main part of a config."""
+    disks, errors, seen = [], [], set()
+    for line in main_lines:
+        m = re.match(r"^([a-z]+\d*):\s*(.*)$", line)
+        if not m or not DISK_KEYS[kind].match(m.group(1)):
+            continue
+        key, value = m.group(1), m.group(2)
+        parts = value.split(",")
+        vol, opts = parts[0].strip(), parts[1:]
+        if vol in ("", "none") or "media=cdrom" in opts or "replicate=0" in opts or vol.startswith("/"):
+            continue
+        if ":" not in vol:
+            errors.append(f"{key}: unknown volume '{vol}'")
+            continue
+        storage, volname = vol.split(":", 1)
+        if storage not in storages:
+            errors.append(f"{key} is on '{storage}' (not ZFS) and cannot be mirrored")
+            continue
+        ds = f"{storages[storage]}/{volname}"
+        if ds not in seen:
+            seen.add(ds)
+            disks.append((key, ds))
+    return disks, errors
+
+
+class Guest:
+    def __init__(self, vmid):
+        self.vmid = str(vmid)
+        qpath = f"/etc/pve/qemu-server/{self.vmid}.conf"
+        lpath = f"/etc/pve/lxc/{self.vmid}.conf"
+        if os.path.exists(qpath):
+            self.kind, self.tool, self.conf_path = "qemu", "qm", qpath
+        elif os.path.exists(lpath):
+            self.kind, self.tool, self.conf_path = "lxc", "pct", lpath
+        else:
+            raise GuestError(f"guest {self.vmid} does not exist on {NODE}")
+
+    def raw(self):
+        with open(self.conf_path) as f:
+            return f.read()
+
+    def api_config(self):
+        p = run(["pvesh", "get", f"/nodes/{NODE}/{self.kind}/{self.vmid}/config", "--output-format", "json"])
+        return json.loads(p.stdout)
+
+    @property
+    def name(self):
+        for line in config_main(self.raw()):
+            m = re.match(r"^(name|hostname):\s*(.+)$", line)
+            if m:
+                return m.group(2).strip()
+        return self.vmid
+
+    def snapshots(self):
+        return config_sections(self.raw())
+
+    def status(self):
+        p = run([self.tool, "status", self.vmid], check=False)
+        return p.stdout.split(":", 1)[1].strip() if ":" in p.stdout else "unknown"
+
+    def disks(self):
+        return parse_disks(self.kind, config_main(self.raw()), zfs_storages())
+
+    def snapshot(self, name, remote_name):
+        run([self.tool, "snapshot", self.vmid, name, "--description",
+             f"zfs-mirror: mirror to {remote_name}"], timeout=900)
+
+    def delsnapshot(self, name):
+        p = run([self.tool, "delsnapshot", self.vmid, name], check=False, timeout=900)
+        if p.returncode != 0:
+            LOG(f"  snapshot {name} of {self.vmid} not deleted: {p.stderr.strip()}")
+            return False
+        return True
+
+    def set_meta(self, tags, desc):
+        conf = self.api_config()
+        args = []
+        if tags != parse_tags(conf.get("tags", "")):
+            args += ["--tags", ";".join(tags)] if tags else ["--delete", "tags"]
+        if desc is not None and desc != conf.get("description", ""):
+            args += ["--description", desc]
+        if args:
+            run([self.tool, "set", self.vmid] + args, timeout=120)
+
+
+# --------------------------------------------------------------------------
+# Status
+# --------------------------------------------------------------------------
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+class Status:
+    def __init__(self):
+        self.d = load_json(STATUS_FILE) or {}
+        self.d.setdefault("vms", {})
+
+    def save(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATUS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATUS_FILE)
+
+    def set(self, **kw):
+        self.d.update(kw)
+        self.save()
+
+    def run_set(self, **kw):
+        self.d.setdefault("run", {}).update(kw)
+        self.save()
+
+    def vm(self, vmid):
+        return self.d["vms"].setdefault(str(vmid), {})
+
+
+def lock_held():
+    try:
+        fd = os.open(LOCK_FILE, os.O_RDONLY | os.O_CREAT, 0o644)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def acquire_lock():
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    for _ in range(20):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            time.sleep(0.1)
+    os.close(fd)
+    return None
+
+
+def vm_state(vmst, stale_days):
+    """ok | error | stale | running | none"""
+    res = vmst.get("result")
+    if res == "running":
+        return "running"
+    if res == "error":
+        return "error"
+    last = parse_iso(vmst.get("last_success"))
+    if not last:
+        return "error" if res else "none"
+    if now() - last > dt.timedelta(days=stale_days):
+        return "stale"
+    return "ok"
+
+
+STATE_TAG = {"ok": TAG_OK, "error": TAG_ERROR, "stale": TAG_STALE, "running": TAG_RUNNING}
+STATE_ICON = {"ok": "✅ OK", "error": "❌ error", "stale": "⚠️ stale", "running": "🔄 running", "none": "– never"}
+
+
+def note_line(vmst, state, remote_name):
+    parts = [f"{NOTE_MARKER} → {remote_name}: {STATE_ICON[state]}"]
+    if vmst.get("last_success"):
+        parts.append(f"last success {fmt_time(vmst['last_success'])}")
+    if state == "ok" and vmst.get("kind"):
+        parts.append(f"{kind_text(vmst['kind'])}, {fmt_bytes(vmst.get('bytes'))} in {fmt_dur(vmst.get('seconds'))}")
+    if state == "error" and vmst.get("error"):
+        parts.append(vmst["error"][:200])
+    return " · ".join(parts)
+
+
+def apply_guest_meta(cfg, g, vmst):
+    """Bring a guest's tags and note up to date with vmst (errors are only logged)."""
+    try:
+        state = vm_state(vmst, float(cfg["STALE_DAYS"]))
+        conf = g.api_config()
+        tags = [t for t in parse_tags(conf.get("tags", "")) if not t.startswith("repl-")]
+        if state in STATE_TAG:
+            tags.append(STATE_TAG[state])
+        desc = update_note(conf.get("description", ""), note_line(vmst, state, cfg["REMOTE_NAME"]))
+        g.set_meta(tags, desc)
+    except (CmdError, GuestError, subprocess.TimeoutExpired, ValueError) as e:
+        LOG(f"  tags/note of {g.vmid} not updated: {e}")
+
+
+def node_section(cfg, st):
+    remote = cfg["REMOTE_NAME"]
+    stale = float(cfg["STALE_DAYS"])
+    d = st.d
+    r = d.get("run", {})
+    lines = [f"{NODE_HEADING} → {remote}", ""]
+    if r.get("started"):
+        res = {"ok": "✅ successful", "error": "❌ with errors", "aborted": "⏹️ aborted",
+               "running": "🔄 running"}.get(r.get("result"), r.get("result") or "–")
+        line = f"Last run: {fmt_time(r['started'])}"
+        if r.get("finished"):
+            line += f" to {fmt_time(r['finished'])[-5:]}"
+        line += f" · {res}"
+        if r.get("remote_shutdown"):
+            line += f" · {remote} shut down afterwards"
+        if r.get("message") and r.get("result") != "ok":
+            line += f" · {r['message']}"
+        lines += [line, ""]
+    lines += ["| VM | Name | State | Last success | Kind | Size | Duration |",
+              "|---:|---|---|---|---|---:|---:|"]
+    for vmid in vmid_list(cfg):
+        v = d["vms"].get(vmid, {})
+        state = vm_state(v, stale)
+        lines.append(f"| {vmid} | {v.get('name', '')} | {STATE_ICON[state]} | {fmt_time(v.get('last_success'))} | "
+                     f"{kind_text(v.get('kind'))} | {fmt_bytes(v.get('bytes'))} | {fmt_dur(v.get('seconds'))} |")
+    lines += ["", f"{NODE_END} {VERSION}</sub>"]
+    return "\n".join(lines)
+
+
+def apply_node_meta(cfg, st):
+    try:
+        p = run(["pvesh", "get", f"/nodes/{NODE}/config", "--output-format", "json"])
+        desc = json.loads(p.stdout).get("description", "")
+        new = update_node_section(desc, node_section(cfg, st))
+        if new != desc:
+            run(["pvesh", "set", f"/nodes/{NODE}/config", "--description", new])
+    except (CmdError, ValueError, subprocess.TimeoutExpired) as e:
+        LOG(f"note of {NODE} not updated: {e}")
+
+
+def merge_tag_style(current):
+    """Add the mirror's tag colors to a tag-style string."""
+    parts, cmap = [], {}
+    for item in [p for p in (current or "").split(",") if p]:
+        if item.startswith("color-map="):
+            for entry in item[len("color-map="):].split(";"):
+                if ":" in entry:
+                    tag, color = entry.split(":", 1)
+                    cmap[tag] = color
+        else:
+            parts.append(item)
+    changed = False
+    for tag, color in TAG_COLORS.items():
+        if tag not in cmap:
+            cmap[tag] = color
+            changed = True
+    parts.append("color-map=" + ";".join(f"{t}:{c}" for t, c in cmap.items()))
+    return ",".join(parts), changed
+
+
+def ensure_tag_style(host):
+    try:
+        p = host.run("pvesh get /cluster/options --output-format json", timeout=60)
+        cur = json.loads(p.stdout).get("tag-style", "")
+        if isinstance(cur, dict):
+            cur = ",".join(f"{k}={v}" for k, v in cur.items())
+        new, changed = merge_tag_style(cur)
+        if changed:
+            host.run(f"pvesh set /cluster/options --tag-style {q(new)}", timeout=60)
+            LOG(f"tag colors set on {host.name}.")
+    except (CmdError, ValueError, subprocess.TimeoutExpired) as e:
+        LOG(f"tag colors not set on {host.name}: {e}")
+
+
+# --------------------------------------------------------------------------
+# Mirroring
+# --------------------------------------------------------------------------
+
+class Ctx:
+    def __init__(self, cfg, args):
+        self.cfg = cfg
+        self.args = args
+        self.remote = Remote(cfg)
+        self.status = Status()
+        self.children = []
+        self.abort = False
+        self.send_flags = shlex.split(cfg["SEND_FLAGS"])
+        buf = getattr(args, "buffer", None)
+        self.buffer_mb = max(0, int(cfg["BUFFER_MB"] if buf is None else buf))
+
+    def check_abort(self):
+        if self.abort:
+            raise Aborted()
+
+    def on_signal(self, signum, frame):
+        self.abort = True
+        for c in self.children:
+            try:
+                c.terminate()
+            except OSError:
+                pass
+
+
+class ByteBuffer:
+    """Bounded buffer between zfs send and ssh (one reader thread, one writer thread)."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.chunks = collections.deque()
+        self.size = 0
+        self.peak = 0
+        self.closed = False
+        self.cv = threading.Condition()
+
+    def put(self, chunk, force=False):
+        with self.cv:
+            while not force and self.size >= self.limit and not self.closed:
+                self.cv.wait()
+            if self.closed:
+                return False
+            self.chunks.append(chunk)
+            self.size += len(chunk)
+            self.peak = max(self.peak, self.size)
+            self.cv.notify_all()
+            return True
+
+    def get(self):
+        with self.cv:
+            while not self.chunks:
+                self.cv.wait()
+            chunk = self.chunks.popleft()
+            self.size -= len(chunk)
+            self.cv.notify_all()
+            return chunk
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.chunks.clear()
+            self.size = 0
+            self.cv.notify_all()
+
+
+def set_pipe_size(fd, size=1 << 20):
+    try:
+        fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, size)
+    except (AttributeError, OSError):
+        pass
+
+
+def transfer(ctx, send_args, recv_cmd, est, progress):
+    """zfs send | ssh zfs receive with progress and an optional buffer.
+
+    Returns (ok, bytes, seconds)."""
+    send_err, recv_err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    send = subprocess.Popen(["zfs", "send"] + send_args, stdout=subprocess.PIPE, stderr=send_err)
+    recv = subprocess.Popen(ctx.remote.base + [recv_cmd], stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=recv_err)
+    ctx.children = [send, recv]
+    fd, out = send.stdout.fileno(), recv.stdin.fileno()
+    set_pipe_size(fd)
+    set_pipe_size(out)
+    buf_mb = ctx.buffer_mb
+    buf = ByteBuffer(buf_mb << 20) if buf_mb > 0 else None
+    reader = None
+    if buf:
+        def read_loop():
+            try:
+                while True:
+                    chunk = os.read(fd, 1 << 20)
+                    if not buf.put(chunk, force=not chunk) or not chunk:
+                        return
+            except OSError:
+                buf.put(b"", force=True)
+
+        reader = threading.Thread(target=read_loop, name="zfs-send-reader", daemon=True)
+        reader.start()
+
+    done, t0 = 0, time.monotonic()
+    last_t, last_done, broken = t0, 0, False
+    try:
+        while not ctx.abort:
+            chunk = buf.get() if buf else os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            try:
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(out, view)
+                    view = view[n:]
+            except (BrokenPipeError, OSError):
+                broken = True
+                break
+            done += len(chunk)
+            t = time.monotonic()
+            if t - last_t >= 5:
+                progress(done, est, (done - last_done) / (t - last_t), buf.size if buf else 0)
+                last_t, last_done = t, done
+    finally:
+        try:
+            recv.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            broken = True
+        if ctx.abort or broken:
+            send.terminate()
+        if buf:
+            buf.close()
+        if reader:
+            reader.join(timeout=30)
+        send.wait()
+        recv.wait()
+        ctx.children = []
+    secs = time.monotonic() - t0
+    ok = send.returncode == 0 and recv.returncode == 0 and not ctx.abort and not broken
+    if not ok and not ctx.abort:
+        for label, fh in (("zfs send", send_err), ("zfs receive", recv_err)):
+            fh.seek(0)
+            msg = fh.read().decode(errors="replace").strip()
+            if msg:
+                LOG(f"    {label}: {msg.splitlines()[-1]}")
+    if buf and done > (64 << 20):
+        LOG(f"    buffer {buf_mb} MiB, peak {fmt_bytes(buf.peak)} used")
+    progress(done, est, done / secs if secs else 0, 0)
+    return ok, done, secs
+
+
+def resume_if_needed(ctx, rds, label, progress):
+    R = ctx.remote
+    for name in (rds, rds + "/%recv"):
+        tok = zget(R, name, "receive_resume_token")
+        if tok and tok != "-":
+            LOG(f"  {label}: interrupted transfer found, resuming …")
+            est = estimate(["-t", tok])
+            ok, done, secs = transfer(ctx, ["-t", tok], f"zfs receive -s {q(rds)}", est, progress)
+            ctx.check_abort()
+            if ok:
+                LOG(f"  {label}: resume finished ({fmt_bytes(done)} in {fmt_dur(secs)}).")
+                return done, secs
+            LOG(f"  {label}: resume failed, discarding the partial receive.")
+            R.run(f"zfs receive -A {q(rds)}", check=False)
+            return 0, 0
+    return 0, 0
+
+
+def replicate_disk(ctx, ds, rds, snap, progress):
+    """Send ds@snap to rds. Returns (kind, bytes, seconds)."""
+    R, args = ctx.remote, ctx.args
+    label = ds.rsplit("/", 1)[-1]
+    extra_bytes, extra_secs = resume_if_needed(ctx, rds, label, progress)
+
+    local = [(n, g) for n, g in snaps(LOCAL, ds) if n.startswith(SNAP_PREFIX)]
+    lguid = dict(local).get(snap)
+    if not lguid:
+        raise GuestError(f"{label}: local snapshot {snap} is missing")
+    rexists = ds_exists(R, rds)
+    remote = snaps(R, rds) if rexists else []
+    rmap = dict(remote)
+
+    base = None
+    for n, g in reversed(local):
+        if n != snap and rmap.get(n) == g:
+            base = n
+            break
+
+    if rexists and not args.force:
+        if remote:
+            written = int(zget(R, rds, "written") or 0)
+            if written > WRITTEN_TOLERANCE:
+                raise GuestError(f"{label}: replica on {R.name} changed since its last snapshot "
+                                 f"({fmt_bytes(written)}) – overwrite only with --force")
+        elif not args.full:
+            raise GuestError(f"{label}: {rds} exists on {R.name} without snapshots – overwrite only with --full")
+
+    if base and not args.full:
+        newer = [n for n, _ in remote[[n for n, _ in remote].index(base) + 1:]]
+        if newer:
+            LOG(f"  {label}: discarding newer snapshots on {R.name}: {', '.join(newer)}")
+            R.run(f"zfs rollback -r {q(rds + '@' + base)}")
+        kind = "inc"
+        send_args = ctx.send_flags + ["-i", "@" + base, f"{ds}@{snap}"]
+        LOG(f"  {label}: incremental from {base}")
+    else:
+        if remote:
+            foreign = [n for n, _ in remote if not n.startswith(OLD_PREFIXES)]
+            if foreign and not args.force:
+                raise GuestError(f"{label}: {rds} has foreign snapshots on {R.name} ({', '.join(foreign)})")
+            for n, _ in remote:
+                R.run(f"zfs destroy {q(rds + '@' + n)}")
+            LOG(f"  {label}: deleted {len(remote)} old snapshots on {R.name}")
+        kind = "full"
+        send_args = ctx.send_flags + [f"{ds}@{snap}"]
+        why = "--full" if args.full else ("no common base" if len(local) > 1 else "first transfer")
+        LOG(f"  {label}: full ({why})")
+
+    if zget(LOCAL, ds, "encryption") not in ("", "-", "off") and "-w" not in send_args:
+        send_args = ["-w"] + send_args
+    est = estimate(send_args)
+    LOG(f"  {label}: estimated {fmt_bytes(est)}")
+    ok, done, secs = transfer(ctx, send_args, f"zfs receive -s -F {q(rds)}", est, progress)
+    ctx.check_abort()
+    if not ok:
+        raise GuestError(f"{label}: transfer failed")
+
+    if dict(snaps(R, rds)).get(snap) != lguid:
+        raise GuestError(f"{label}: {snap} did not arrive on {R.name}")
+
+    ours = [n for n, _ in snaps(R, rds) if n.startswith(SNAP_PREFIX) and n != snap]
+    keep = max(0, int(ctx.cfg["REMOTE_RETENTION"]) - 1)
+    for n in ours[:len(ours) - keep] if len(ours) > keep else []:
+        R.run(f"zfs destroy {q(rds + '@' + n)}", check=False)
+    LOG(f"  {label}: done, {fmt_bytes(done)} in {fmt_dur(secs)} ({fmt_bytes(done / secs if secs else 0)}/s)")
+    return kind, done + extra_bytes, secs + extra_secs
+
+
+def check_remote_guest(ctx, g):
+    R = ctx.remote
+    other = "lxc" if g.kind == "qemu" else "qemu-server"
+    own = "qemu-server" if g.kind == "qemu" else "lxc"
+    if R.run(f"test -e /etc/pve/{other}/{g.vmid}.conf", check=False).returncode == 0:
+        raise GuestError(f"ID {g.vmid} is a different guest type on {R.name}")
+    p = R.run(f"cat /etc/pve/{own}/{g.vmid}.conf", check=False)
+    if p.returncode != 0:
+        return
+    rname, rtags = "", []
+    for line in config_main(p.stdout):
+        m = re.match(r"^(name|hostname):\s*(.+)$", line)
+        if m:
+            rname = m.group(2).strip()
+        if line.startswith("tags:"):
+            rtags = parse_tags(line[5:])
+    if rname != g.name and REPLICA_TAG not in rtags and not ctx.args.force:
+        raise GuestError(f"ID {g.vmid} is a different machine on {R.name} ('{rname}')")
+    st = R.run(f"{g.tool} status {g.vmid}", check=False).stdout
+    if "running" in st:
+        raise GuestError(f"the replica is running on {R.name}")
+
+
+def replicate_guest(ctx, vmid, idx, total):
+    cfg, st = ctx.cfg, ctx.status
+    vmst = st.vm(vmid)
+    g = None
+    try:
+        g = Guest(vmid)
+        vmst.update(name=g.name, kind_guest=g.kind, last_run=now_iso(), result="running", error="")
+        st.save()
+        LOG(f"[{idx}/{total}] {g.vmid} {g.name} ({g.status()})")
+        disks, errors = g.disks()
+        if errors:
+            raise GuestError("; ".join(errors))
+        if not disks:
+            raise GuestError("no ZFS disks found")
+        check_remote_guest(ctx, g)
+        apply_guest_meta(cfg, g, vmst)
+
+        snap = SNAP_PREFIX + now().strftime("%Y%m%d-%H%M%S")
+        LOG(f"  Snapshot {snap}")
+        g.snapshot(snap, cfg["REMOTE_NAME"])
+        ctx.check_abort()
+
+        kinds, total_bytes, total_secs, failures = set(), 0, 0.0, []
+        for dno, (key, ds) in enumerate(disks, 1):
+            ctx.check_abort()
+
+            def progress(done, est, rate, buffered=0, dno=dno, label=ds.rsplit("/", 1)[-1]):
+                frac = min(1.0, done / est) if est else 0.0
+                pct = ((idx - 1) + ((dno - 1) + frac) / len(disks)) / total * 100
+                st.run_set(disk=label, disk_index=dno, disk_total=len(disks), bytes_done=done, buffered=buffered,
+                           bytes_total=est, rate=int(rate), percent=round(pct, 1))
+
+            try:
+                kind, b, s = replicate_disk(ctx, ds, remote_dataset(cfg, ds), snap, progress)
+                kinds.add(kind)
+                total_bytes += b
+                total_secs += s
+            except (GuestError, CmdError, subprocess.TimeoutExpired) as e:
+                LOG(f"  error: {e}")
+                failures.append(str(e))
+        ctx.check_abort()
+        if failures:
+            raise GuestError("; ".join(failures))
+
+        own = "qemu-server" if g.kind == "qemu" else "lxc"
+        ctx.remote.run(f"cat > /etc/pve/{own}/{g.vmid}.conf", input=replica_config(g.raw()))
+        LOG(f"  config copied to {ctx.remote.name}")
+
+        ours = sorted(s for s in g.snapshots() if s.startswith(SNAP_PREFIX))
+        keep = int(cfg["RETENTION"])
+        for old in ours[:-keep] if len(ours) > keep else []:
+            LOG(f"  deleting old snapshot {old}")
+            g.delsnapshot(old)
+
+        vmst.update(result="ok", last_success=now_iso(), snapshot=snap,
+                    kind="full" if "full" in kinds else "inc", bytes=total_bytes, seconds=int(total_secs))
+        LOG(f"  OK: {fmt_bytes(total_bytes)} in {fmt_dur(total_secs)}")
+        return True
+    except Aborted:
+        vmst.update(result="error", error="aborted")
+        raise
+    except (GuestError, CmdError, subprocess.TimeoutExpired, OSError) as e:
+        vmst.update(result="error", error=str(e)[:300])
+        LOG(f"  ERROR {vmid}: {e}")
+        return False
+    finally:
+        st.save()
+        if g:
+            apply_guest_meta(cfg, g, vmst)
+
+
+def wait_for_remote(ctx):
+    cfg, R, st = ctx.cfg, ctx.remote, ctx.status
+    if R.ready(cfg["REMOTE_POOL"]):
+        LOG(f"{R.name} is already reachable.")
+        return False
+    timeout = int(cfg["WAIT_TIMEOUT"])
+    st.set(code="waiting", message=f"Waiting for {R.name} (up to {timeout // 60} min)")
+    LOG(f"Waiting for {R.name} ({R.host}), at most {timeout} s …")
+    t0 = time.monotonic()
+    last_wol = -1e9
+    while time.monotonic() - t0 < timeout:
+        ctx.check_abort()
+        if cfg["WAKE_MAC"] and time.monotonic() - last_wol > 60:
+            for mac in cfg["WAKE_MAC"].split():
+                run(["wakeonlan", mac], check=False)
+            last_wol = time.monotonic()
+        if R.ready(cfg["REMOTE_POOL"]):
+            LOG(f"{R.name} is ready (after {int(time.monotonic() - t0)} s).")
+            time.sleep(20)  # let pmxcfs and services on the target settle
+            return True
+        time.sleep(10)
+    raise GuestError(f"{R.name} was not reachable after {timeout // 60} min")
+
+
+def shutdown_remote(ctx):
+    R = ctx.remote
+    LOG(f"Shutting down {R.name} …")
+    ctx.status.set(code="shutdown", message=f"Shutting down {R.name}")
+    R.run("systemctl --no-block poweroff", check=False, timeout=30)
+    R.close()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 600:
+        if not R.port_open():
+            LOG(f"{R.name} is off the network (after {int(time.monotonic() - t0)} s).")
+            return True
+        time.sleep(10)
+    LOG(f"{R.name} was still reachable after 10 min.")
+    return False
+
+
+def cmd_run(cfg, args):
+    if args.from_request:
+        req = load_json(REQUEST_FILE) or {}
+        try:
+            os.remove(REQUEST_FILE)
+        except OSError:
+            pass
+        for k in ("full", "force", "shutdown", "vm", "buffer"):
+            v = req.get(k)
+            if v is not None and v is not False and v != []:
+                setattr(args, k, v)
+    vmids = args.vm or vmid_list(cfg)
+    if not vmids:
+        print(f"No guests configured (VMIDS in {args.config}).", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        return dry_run(cfg, args, vmids)
+
+    lock = acquire_lock()
+    if lock is None:
+        print("A mirror run is already in progress.", file=sys.stderr)
+        return 1
+    ctx = Ctx(cfg, args)
+    signal.signal(signal.SIGTERM, ctx.on_signal)
+    signal.signal(signal.SIGINT, ctx.on_signal)
+    LOG.open_file(int(cfg["LOG_KEEP"]))
+    st = ctx.status
+    policy = args.shutdown or cfg["SHUTDOWN"]
+    st.set(code="starting", message="Starting", pid=os.getpid(), version=VERSION,
+           run={"started": now_iso(), "finished": None, "result": "running", "vm_total": len(vmids),
+                "vm_index": 0, "percent": 0, "full": bool(args.full), "shutdown_policy": policy,
+                "log": LOG.path, "remote_shutdown": False})
+    LOG(f"zfs-mirror {VERSION}: {NODE} → {ctx.remote.name}, guests {' '.join(vmids)}"
+        f"{', full' if args.full else ''}, shutdown: {policy}, "
+        f"buffer: {f'{ctx.buffer_mb} MiB' if ctx.buffer_mb else 'off'}")
+
+    result, message, woken, errors = "error", "", False, 0
+    try:
+        woken = wait_for_remote(ctx)
+        st.set(remote_online=True)
+        ensure_tag_style(ctx.remote)
+        for idx, vmid in enumerate(vmids, 1):
+            ctx.check_abort()
+            st.set(code="running", message=f"Mirroring {vmid} ({idx}/{len(vmids)})")
+            st.run_set(vm=vmid, vm_index=idx, percent=round((idx - 1) / len(vmids) * 100, 1),
+                       disk=None, bytes_done=0, bytes_total=0, rate=0)
+            if not replicate_guest(ctx, vmid, idx, len(vmids)):
+                errors += 1
+        result = "ok" if errors == 0 else "error"
+        message = "All guests mirrored" if errors == 0 else f"{errors} of {len(vmids)} guests failed"
+    except Aborted:
+        result, message = "aborted", "Run was aborted"
+    except (GuestError, CmdError, subprocess.TimeoutExpired, OSError) as e:
+        result, message = "error", str(e)[:300]
+    LOG(f"Result: {result} – {message}")
+
+    shutdown = False
+    if result != "aborted" and (result == "ok" or cfg["SHUTDOWN_ON_ERROR"] == "yes"):
+        if policy == "always" or (policy == "if-woken" and woken):
+            if ctx.remote.port_open():
+                shutdown = shutdown_remote(ctx)
+        else:
+            LOG(f"{ctx.remote.name} stays on (shutdown: {policy}).")
+    elif result != "ok":
+        LOG(f"{ctx.remote.name} stays on because of the error.")
+    ctx.remote.close()
+
+    fin = now_iso()
+    st.run_set(finished=fin, result=result, message=message, remote_shutdown=shutdown,
+               percent=100 if result == "ok" else st.d.get("run", {}).get("percent", 0))
+    upd = dict(code="idle" if result == "ok" else result, message=message, last_result=result,
+               last_finished=fin, pid=None, remote_online=ctx.remote.port_open())
+    if result == "ok":
+        upd["last_success"] = fin
+    st.set(**upd)
+    apply_node_meta(cfg, st)
+    return 0 if result == "ok" else 1
+
+
+def dry_run(cfg, args, vmids):
+    R = Remote(cfg)
+    online = R.ready(cfg["REMOTE_POOL"])
+    print(f"Target {R.name} ({R.host}): {'reachable' if online else 'not reachable'}")
+    for vmid in vmids:
+        try:
+            g = Guest(vmid)
+        except GuestError as e:
+            print(f"{vmid}: {e}")
+            continue
+        disks, errors = g.disks()
+        ours = [s for s in g.snapshots() if s.startswith(SNAP_PREFIX)]
+        print(f"{vmid} {g.name} ({g.status()}): {len(disks)} disk(s), {len(ours)} own snapshots")
+        for e in errors:
+            print(f"   ERROR {e}")
+        for key, ds in disks:
+            rds = remote_dataset(cfg, ds)
+            line = f"   {key}: {ds} -> {rds}"
+            if online:
+                local = [(n, gd) for n, gd in snaps(LOCAL, ds) if n.startswith(SNAP_PREFIX)]
+                rmap = dict(snaps(R, rds))
+                base = next((n for n, gd in reversed(local) if rmap.get(n) == gd), None)
+                tok = zget(R, rds, "receive_resume_token")
+                line += f" | base: {base or '– (full)'}"
+                if tok and tok != "-":
+                    line += " | partial receive present"
+                if ds_exists(R, rds):
+                    line += f" | written {fmt_bytes(zget(R, rds, 'written'))}"
+                else:
+                    line += " | new on target"
+            print(line)
+    R.close()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Other commands
+# --------------------------------------------------------------------------
+
+def cmd_status(cfg, args):
+    st = Status().d
+    code = st.get("code", "idle")
+    running = lock_held() or (code == "starting" and service_active())
+    message = st.get("message", "")
+    if code in ACTIVE_CODES and not running:
+        code, message = "aborted", "Run was interrupted"
+    elif running and code not in ACTIVE_CODES:
+        code = "starting"
+    stale_days = float(cfg["STALE_DAYS"])
+    vms, stale_vms, failed_vms = {}, [], []
+    for vmid in vmid_list(cfg):
+        v = dict(st.get("vms", {}).get(vmid, {}))
+        state = vm_state(v, stale_days)
+        last = parse_iso(v.get("last_success"))
+        v["state"] = state
+        v["age_hours"] = round((now() - last).total_seconds() / 3600, 1) if last else None
+        vms[vmid] = v
+        if state == "stale":
+            stale_vms.append(vmid)
+        if state in ("error", "none"):
+            failed_vms.append(vmid)
+    remote = Remote(cfg)
+    out = {
+        "state": STATE_TEXT.get(code, code).format(remote=cfg["REMOTE_NAME"]),
+        "code": code,
+        "message": message,
+        "running": running,
+        "run": st.get("run", {}),
+        "last_result": st.get("last_result"),
+        "last_success": st.get("last_success"),
+        "last_finished": st.get("last_finished"),
+        "remote": {"name": cfg["REMOTE_NAME"], "host": cfg["REMOTE"], "online": remote.port_open(1.0)},
+        "vms": vms,
+        "stale_vms": stale_vms,
+        "failed_vms": failed_vms,
+        "problem": code in ("error", "aborted") or bool(stale_vms) or bool(failed_vms),
+        "version": VERSION,
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def service_active():
+    return run(["systemctl", "is-active", SERVICE], check=False).stdout.strip() in ("active", "activating")
+
+
+def cmd_start(cfg, args):
+    if lock_held() or service_active():
+        print("already running")
+        return 0
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(REQUEST_FILE, "w") as f:
+        json.dump({"full": args.full, "force": args.force, "shutdown": args.shutdown, "vm": args.vm,
+                   "buffer": args.buffer,
+                   "requested": now_iso()}, f)
+    st = Status()
+    st.set(code="starting", message="Starting")
+    run(["systemctl", "start", "--no-block", SERVICE])
+    print("started")
+    return 0
+
+
+def cmd_stop(cfg, args):
+    run(["systemctl", "stop", "--no-block", SERVICE], check=False)
+    print("abort requested")
+    return 0
+
+
+def cmd_refresh(cfg, args):
+    LOG.quiet = args.quiet
+    if lock_held():
+        return 0
+    st = Status()
+    for vmid in vmid_list(cfg):
+        try:
+            g = Guest(vmid)
+        except GuestError:
+            continue
+        st.vm(vmid).setdefault("name", g.name)
+        apply_guest_meta(cfg, g, st.vm(vmid))
+    st.save()
+    apply_node_meta(cfg, st)
+    return 0
+
+
+def cmd_setup_tags(cfg, args):
+    ensure_tag_style(LOCAL)
+    return 0
+
+
+def snapshot_plan(host, pool):
+    """Old replicate-/mirror- snapshots: [(type, vmid|dataset, kind, snapname)]."""
+    p = host.run("for f in /etc/pve/qemu-server/*.conf /etc/pve/lxc/*.conf; do [ -e \"$f\" ] || continue; "
+                 "echo \"== $f\"; grep '^\\[' \"$f\" || true; done", check=False)
+    guests, cur = {}, None
+    for line in p.stdout.splitlines():
+        if line.startswith("== "):
+            cur = os.path.basename(line[3:]).split(".")[0]
+            kind = "lxc" if "/lxc/" in line else "qemu"
+            guests[cur] = (kind, [])
+        elif cur and line.startswith("["):
+            guests[cur][1].append(line.strip()[1:-1])
+    plan, covered = [], set()
+    for vmid, (kind, sections) in sorted(guests.items()):
+        for s in sections:
+            if s.startswith(OLD_PREFIXES):
+                plan.append(("guest", vmid, kind, s))
+                covered.add((vmid, s))
+    p = host.run(f"zfs list -H -o name -t snapshot -r {q(pool)}", check=False)
+    for line in p.stdout.splitlines():
+        ds, _, snap = line.partition("@")
+        if not snap.startswith(OLD_PREFIXES):
+            continue
+        m = re.search(r"(?:vm|subvol|base)-(\d+)-", ds)
+        if m and (m.group(1), snap) in covered:
+            continue
+        plan.append(("zfs", ds, None, snap))
+    return plan
+
+
+def execute_plan(host, plan):
+    errors = 0
+    for typ, a, kind, snap in plan:
+        if typ == "guest":
+            tool = "pct" if kind == "lxc" else "qm"
+            p = host.run(f"{tool} delsnapshot {a} {q(snap)}", check=False, timeout=900)
+            if p.returncode != 0:
+                p = host.run(f"{tool} delsnapshot {a} {q(snap)} --force", check=False, timeout=900)
+        else:
+            p = host.run(f"zfs destroy {q(a + '@' + snap)}", check=False, timeout=900)
+        ok = p.returncode == 0
+        errors += 0 if ok else 1
+        print(f"  {'deleted' if ok else 'ERROR  '} {a}@{snap}" + ("" if ok else f": {p.stderr.strip()}"))
+    return errors
+
+
+def cmd_cleanup(cfg, args):
+    if lock_held():
+        print("A mirror run is in progress.", file=sys.stderr)
+        return 1
+    targets = []
+    if not args.remote_only:
+        targets.append((LOCAL, cfg["LOCAL_POOL"]))
+    if not args.local_only:
+        R = Remote(cfg)
+        if R.ready(cfg["REMOTE_POOL"]):
+            targets.append((R, cfg["REMOTE_POOL"]))
+        else:
+            print(f"{R.name} is not reachable – nothing is cleaned up there.")
+    errors = 0
+    for host, pool in targets:
+        plan = snapshot_plan(host, pool)
+        print(f"== {host.name}: {len(plan)} Snapshot(s)")
+        for typ, a, kind, snap in plan:
+            print(f"  {'guest ' + a if typ == 'guest' else a}: {snap}")
+        if args.yes and plan:
+            errors += execute_plan(host, plan)
+        if isinstance(host, Remote):
+            host.close()
+    if not args.yes:
+        print("Nothing deleted. Run with --yes.")
+    return 1 if errors else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="zfs-mirror", description="Mirror Proxmox guests with ZFS send/receive")
+    ap.add_argument("--version", action="version", version=f"zfs-mirror {VERSION}")
+    ap.add_argument("--config", default=CONF_PATH)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def run_opts(p):
+        p.add_argument("--vm", action="append", help="only this guest ID (repeatable)")
+        p.add_argument("--full", action="store_true", help="full instead of incremental transfer")
+        p.add_argument("--force", action="store_true", help="overwrite changed replicas")
+        p.add_argument("--shutdown", choices=["always", "if-woken", "never"], help="shut down the target afterwards")
+        p.add_argument("--buffer", type=int, metavar="MiB", help="buffer per transfer (0 = off)")
+
+    p = sub.add_parser("run", help="mirror now")
+    run_opts(p)
+    p.add_argument("--dry-run", action="store_true", help="only show what would happen")
+    p.add_argument("--from-request", action="store_true", help=argparse.SUPPRESS)
+    p = sub.add_parser("start", help="start a run as a background service")
+    run_opts(p)
+    sub.add_parser("stop", help="abort the running mirror")
+    sub.add_parser("status", help="state as JSON")
+    p = sub.add_parser("refresh", help="update tags and notes")
+    p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("cleanup", help="delete old replicate-/mirror- snapshots")
+    p.add_argument("--yes", action="store_true", help="really delete")
+    p.add_argument("--local-only", action="store_true")
+    p.add_argument("--remote-only", action="store_true")
+    sub.add_parser("setup-tags", help="set tag colors")
+
+    args = ap.parse_args(argv)
+    cfg = load_config(args.config)
+    if args.cmd in ("run", "start", "cleanup") and not cfg["REMOTE"]:
+        print(f"REMOTE is not set (enter the target host in {args.config}).", file=sys.stderr)
+        return 2
+    handler = {"run": cmd_run, "start": cmd_start, "stop": cmd_stop, "status": cmd_status,
+               "refresh": cmd_refresh, "cleanup": cmd_cleanup, "setup-tags": cmd_setup_tags}[args.cmd]
+    return handler(cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
