@@ -34,7 +34,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 CONF_PATH = "/etc/zfs-mirror.conf"
 STATE_DIR = "/var/lib/zfs-mirror"
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")
@@ -98,6 +98,8 @@ DEFAULTS = {
     "REMOTE_UPGRADE": "no",
     "UPGRADE_CATCHUP_DAYS": "35",
     "UPGRADE_TIMEOUT": "2700",
+    "GUEST_FSTRIM": "no",
+    "GUEST_FSTRIM_TIMEOUT": "600",
 }
 
 NODE = socket.gethostname().split(".")[0]
@@ -482,6 +484,34 @@ def config_main(text):
     return lines
 
 
+def agent_enabled(main_lines):
+    """Is the QEMU guest agent switched on in the config (agent: 1 / agent: enabled=1,...)?"""
+    for line in main_lines:
+        if line.startswith("agent:"):
+            for part in line.split(":", 1)[1].strip().split(","):
+                if part in ("1", "enabled=1"):
+                    return True
+    return False
+
+
+def parse_fstrim(text):
+    """Output of `qm guest cmd <id> fstrim` -> (trimmed bytes, [errors]).
+
+    Paths without TRIM support (read-only images, snap/squashfs mounts) are counted, not listed."""
+    d = json.loads(text)
+    total, errors, unsupported = 0, [], 0
+    for path in d.get("paths", []):
+        err = path.get("error")
+        if err and "not supported" in err:
+            unsupported += 1
+        elif err:
+            errors.append(f"{path.get('path')}: {err}")
+        total += int(path.get("trimmed") or 0)
+    if unsupported:
+        errors.append(f"{unsupported} path(s) without TRIM support")
+    return total, errors
+
+
 def config_sections(text):
     return [s for s in re.findall(r"^\[([^\]]+)\]\s*$", text, re.M)
             if s != "PENDING" and not s.startswith("special:")]
@@ -607,6 +637,21 @@ class Guest:
 
     def disks(self):
         return parse_disks(self.kind, config_main(self.raw()), zfs_storages())
+
+    def fstrim(self, timeout):
+        """Let the guest discard its free blocks through the guest agent; returns trimmed bytes."""
+        if self.kind != "qemu":
+            raise GuestError("only for VMs")
+        if not agent_enabled(config_main(self.raw())):
+            raise GuestError("guest agent not enabled")
+        p = run(["qm", "guest", "cmd", self.vmid, "fstrim"], check=False, timeout=timeout)
+        if p.returncode != 0:
+            raise GuestError((p.stderr or p.stdout).strip().splitlines()[-1:][0] if (p.stderr or p.stdout).strip()
+                             else f"qm guest cmd fstrim -> {p.returncode}")
+        total, errors = parse_fstrim(p.stdout)
+        if errors:
+            LOG(f"  fstrim: {'; '.join(errors)[:200]}")
+        return total
 
     def snapshot(self, name, remote_name):
         run([self.tool, "snapshot", self.vmid, name, "--description",
@@ -1096,6 +1141,16 @@ def replicate_guest(ctx, vmid, idx, total):
             raise GuestError("no ZFS disks found")
         check_remote_guest(ctx, g)
         apply_guest_meta(cfg, g, vmst)
+
+        if cfg["GUEST_FSTRIM"] == "yes" and g.kind == "qemu" and g.status() == "running":
+            try:
+                t0 = time.monotonic()
+                trimmed = g.fstrim(int(cfg["GUEST_FSTRIM_TIMEOUT"]))
+                vmst.update(fstrim=now_iso(), fstrim_bytes=trimmed)
+                LOG(f"  fstrim: {fmt_bytes(trimmed)} trimmed in {fmt_dur(time.monotonic() - t0)}")
+            except (GuestError, CmdError, subprocess.TimeoutExpired, ValueError) as e:
+                LOG(f"  fstrim skipped: {str(e)[:200]}")
+            ctx.check_abort()
 
         snap = SNAP_PREFIX + now().strftime("%Y%m%d-%H%M%S")
         LOG(f"  Snapshot {snap}")

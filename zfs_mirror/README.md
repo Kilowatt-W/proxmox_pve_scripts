@@ -13,7 +13,8 @@ source host and talks to the target over SSH.
 1. Wait up to `WAIT_TIMEOUT` until the target answers on SSH and its pool is
    imported (optionally sending Wake-on-LAN). Anything else can switch it on, for
    example a smart plug in Home Assistant.
-2. Per guest: snapshot `replicate-YYYYmmdd-HHMMSS` with `qm snapshot` / `pct snapshot`
+2. Per guest: optionally `fstrim` inside a running VM (`GUEST_FSTRIM`, see below), then
+   snapshot `replicate-YYYYmmdd-HHMMSS` with `qm snapshot` / `pct snapshot`
    (all disks at once), then per disk an incremental stream from the newest snapshot
    that **both** sides have (same GUID). Without a common base, or with `--full`,
    a full stream.
@@ -89,6 +90,15 @@ before it is shut down; while it is off, the last known state is shown. Note tha
 monthly TRIM job only trims NVMe pools unless `org.debian:periodic-trim=enable` is
 set, so SATA SSD pools are often never trimmed. For a target that is usually off,
 `zpool set autotrim=on <pool>` is the better choice.
+
+Free space of the guests: space deleted inside a VM stays allocated on its zvol - and in
+the replica - until the guest discards it. That needs `discard=on` on the disk and a guest
+that trims; Debian and Ubuntu run `fstrim.timer` weekly, Alpine, appliances and many
+others do not. With `GUEST_FSTRIM=yes` a run asks every running VM to trim through the
+guest agent (`qm guest cmd <id> fstrim`) right before its snapshot, so the next transfer
+already carries the freed blocks. VMs without the agent, stopped VMs and containers are
+skipped; a failed trim is only logged. Freed space shows up on the pool once the older
+snapshots are rotated out (`RETENTION`, `REMOTE_RETENTION`).
 
 Updates of the target: a target that is usually off never updates itself. With
 `REMOTE_UPGRADE=first-sunday` a successful run on the first Sunday of the month installs

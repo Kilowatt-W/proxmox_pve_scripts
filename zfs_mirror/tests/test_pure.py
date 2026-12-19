@@ -239,5 +239,23 @@ Conf pve-manager (9.3.2 Proxmox:9.3/trixie [amd64])
         self.assertTrue(zm.upgrade_due(dict(zm.DEFAULTS), argparse.Namespace(upgrade=True), None, monday)[0])
 
 
+    def test_agent_enabled(self):
+        self.assertTrue(zm.agent_enabled(["name: a", "agent: 1"]))
+        self.assertTrue(zm.agent_enabled(["agent: 1,freeze-fs=0,fstrim_cloned_disks=1"]))
+        self.assertTrue(zm.agent_enabled(["agent: enabled=1,type=virtio"]))
+        self.assertFalse(zm.agent_enabled(["agent: 0"]))
+        self.assertFalse(zm.agent_enabled(["agent: enabled=0,fstrim_cloned_disks=1"]))
+        self.assertFalse(zm.agent_enabled(["name: a"]))
+
+    def test_parse_fstrim(self):
+        out = '{"paths": [{"minimum": 0, "path": "/boot", "trimmed": 252242944},' \
+              ' {"minimum": 0, "path": "/", "trimmed": 51246870528},' \
+              ' {"path": "/mnt/x", "error": "Permission denied"},' \
+              ' {"path": "/snap/a", "error": "trim not supported"}, {"path": "/snap/b", "error": "trim not supported"}]}'
+        total, errors = zm.parse_fstrim(out)
+        self.assertEqual(total, 252242944 + 51246870528)
+        self.assertEqual(errors, ["/mnt/x: Permission denied", "2 path(s) without TRIM support"])
+
+
 if __name__ == "__main__":
     unittest.main()
