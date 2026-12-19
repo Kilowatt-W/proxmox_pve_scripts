@@ -20,7 +20,8 @@ source host and talks to the target over SSH.
 3. After success: copy the guest config to the target (without snapshot sections,
    `onboot: 0`, tag `replica`) and delete old snapshots beyond `RETENTION` (source)
    and `REMOTE_RETENTION` (target).
-4. Shut the target down (`SHUTDOWN=always|if-woken|never`).
+4. Optionally install the target's package updates (`REMOTE_UPGRADE`, see below).
+5. Shut the target down (`SHUTDOWN=always|if-woken|never`).
 
 ## Safety
 
@@ -58,13 +59,15 @@ zfs-mirror run --dry-run
 ## Commands
 
 ```
-zfs-mirror run [--vm ID]… [--full] [--force] [--shutdown always|if-woken|never] [--buffer MiB] [--dry-run]
+zfs-mirror run [--vm ID]… [--full] [--force] [--shutdown always|if-woken|never] [--buffer MiB]
+               [--upgrade|--no-upgrade] [--dry-run]
 zfs-mirror start [same options]   # run as a background service (zfs-mirror.service)
 zfs-mirror stop                   # abort the running service
 zfs-mirror status                 # state as JSON
 zfs-mirror refresh                # update tags and notes (timer, hourly)
 zfs-mirror cleanup [--yes] [--local-only|--remote-only]   # old replicate-/mirror- snapshots
 zfs-mirror setup-tags             # tag colors in the datacenter options
+zfs-mirror upgrade-check [--refresh]   # the target's pending updates, installs nothing
 ```
 
 `start` returns at once, so it can be called from something with a short timeout
@@ -86,6 +89,22 @@ before it is shut down; while it is off, the last known state is shown. Note tha
 monthly TRIM job only trims NVMe pools unless `org.debian:periodic-trim=enable` is
 set, so SATA SSD pools are often never trimmed. For a target that is usually off,
 `zpool set autotrim=on <pool>` is the better choice.
+
+Updates of the target: a target that is usually off never updates itself. With
+`REMOTE_UPGRADE=first-sunday` a successful run on the first Sunday of the month installs
+the target's updates (`apt-get dist-upgrade`, keeping changed config files) before it is
+shut down; a run also catches up when the last check is older than `UPGRADE_CATCHUP_DAYS`.
+`always` updates on every run, `--upgrade` / `--no-upgrade` decide for one run. The
+updates run after mirroring, so a failed update never costs a mirror. Nothing is
+installed when
+- apt would remove a package,
+- a mirrored guest runs on the target (e.g. after a failover), or
+- the target would get a package newer than the source has it. Proxmox, kernel, QEMU,
+  LXC and ZFS packages the source does not have yet are held back too, so update the
+  source first.
+
+A new kernel is used from the target's next boot. The result (`ok`, `current`, `blocked`,
+`skipped`, `error`) is in the `upgrade` part of `zfs-mirror status` and in the node note.
 
 Settings: `/etc/zfs-mirror.conf` (template `zfs-mirror.conf`). Logs:
 `journalctl -u zfs-mirror` and `/var/log/zfs-mirror/run-*.log`. State:
@@ -120,7 +139,7 @@ reload `command_line` and `template` (or restart Home Assistant). Entities:
 | `sensor.zfs_mirror_speed` | current transfer rate in Mbit/s (0 when idle) |
 | `sensor.zfs_mirror_last_success` | time of the last successful run |
 | `sensor.zfs_mirror_vm_<id>` | last successful mirror per guest |
-| `binary_sensor.zfs_mirror_problem` | error, abort or stale mirror |
+| `binary_sensor.zfs_mirror_problem` | error, abort or stale mirror, failed update of the target |
 | `sensor.zfs_trim_source`, `sensor.zfs_trim_target` | TRIM progress of both pools in %; attributes state, autotrim, periodic trim |
 | `sensor.zfs_pool_source`, `sensor.zfs_pool_target` | pool capacity in %; attributes size, allocated, free, fragmentation, health |
 

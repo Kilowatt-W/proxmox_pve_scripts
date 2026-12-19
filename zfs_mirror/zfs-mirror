@@ -6,13 +6,15 @@ to /var/lib/zfs-mirror/status.json and shows it in Proxmox (tags, notes) and
 through `zfs-mirror status` (JSON, e.g. for Home Assistant).
 
 Commands:
-  run         mirror now (waits for the target host, shuts it down afterwards)
+  run         mirror now (waits for the target host, optionally updates it,
+              shuts it down afterwards)
   start       start a run as a systemd service in the background
   stop        abort the running service
   status      print the state as JSON
   refresh     update tags and notes (mark stale mirrors)
   cleanup     list old replicate-/mirror- snapshots, delete them with --yes
   setup-tags  set the tag colors in the datacenter options
+  upgrade-check  show the target's pending updates without installing them
 """
 
 import argparse
@@ -32,7 +34,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 CONF_PATH = "/etc/zfs-mirror.conf"
 STATE_DIR = "/var/lib/zfs-mirror"
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")
@@ -69,11 +71,12 @@ STATE_TEXT = {
     "starting": "Starting",
     "waiting": "Waiting for {remote}",
     "running": "Mirroring",
+    "upgrading": "Updating {remote}",
     "shutdown": "Shutting down {remote}",
     "error": "Error",
     "aborted": "Aborted",
 }
-ACTIVE_CODES = ("starting", "waiting", "running", "shutdown")
+ACTIVE_CODES = ("starting", "waiting", "running", "upgrading", "shutdown")
 
 DEFAULTS = {
     "REMOTE": "",
@@ -92,6 +95,9 @@ DEFAULTS = {
     "SEND_FLAGS": "",
     "LOG_KEEP": "30",
     "BUFFER_MB": "256",
+    "REMOTE_UPGRADE": "no",
+    "UPGRADE_CATCHUP_DAYS": "35",
+    "UPGRADE_TIMEOUT": "2700",
 }
 
 NODE = socket.gethostname().split(".")[0]
@@ -749,6 +755,12 @@ def node_section(cfg, st):
         if r.get("message") and r.get("result") != "ok":
             line += f" · {r['message']}"
         lines += [line, ""]
+    u = d.get("upgrade") or {}
+    if u.get("checked"):
+        res = {"ok": "✅", "current": "✅ up to date", "blocked": "⏸️ held back", "skipped": "⏭️ skipped",
+               "error": "❌", "aborted": "⏹️ aborted"}.get(u.get("result"), u.get("result"))
+        lines += [f"Updates on {remote}: {fmt_time(u['checked'])} · {res} · {u.get('message', '')}"
+                  + (" · new kernel" if u.get("kernel") else ""), ""]
     lines += ["| VM | Name | State | Last success | Kind | Size | Duration |",
               "|---:|---|---|---|---|---:|---:|"]
     for vmid in vmid_list(cfg):
@@ -1184,6 +1196,193 @@ def shutdown_remote(ctx):
     return False
 
 
+# --------------------------------------------------------------------------
+# Package updates of the target
+# --------------------------------------------------------------------------
+
+# Packages the target must never get in a newer version than the source has,
+# also when the source does not have them yet (e.g. a new kernel package).
+PINNED_NEW = re.compile(r"^(proxmox-|pve-|libpve-|qemu-server|lxc-pve|lxcfs|zfs|libzfs|libzpool|libnvpair|libuutil|ceph)")
+APT_ENV = ("DEBIAN_FRONTEND=noninteractive apt-get -q -o DPkg::Lock::Timeout=600 "
+           "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold")
+
+
+def _deb_order(c):
+    if c == "~":
+        return -1
+    if c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _deb_cmp_part(a, b):
+    while a or b:
+        na, nb = re.match(r"\D*", a).group(), re.match(r"\D*", b).group()
+        a, b = a[len(na):], b[len(nb):]
+        for i in range(max(len(na), len(nb))):
+            ca = _deb_order(na[i]) if i < len(na) else 0
+            cb = _deb_order(nb[i]) if i < len(nb) else 0
+            if ca != cb:
+                return -1 if ca < cb else 1
+        da, db = re.match(r"\d*", a).group(), re.match(r"\d*", b).group()
+        a, b = a[len(da):], b[len(db):]
+        if int(da or 0) != int(db or 0):
+            return -1 if int(da or 0) < int(db or 0) else 1
+    return 0
+
+
+def deb_cmp(x, y):
+    """Compare two Debian versions like dpkg --compare-versions: -1, 0 or 1."""
+    def split(v):
+        e, _, rest = v.partition(":") if ":" in v else ("0", "", v)
+        u, _, r = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(e or 0), u, r
+    ex, ux, rx = split(x)
+    ey, uy, ry = split(y)
+    if ex != ey:
+        return -1 if ex < ey else 1
+    return _deb_cmp_part(ux, uy) or _deb_cmp_part(rx, ry)
+
+
+APT_INST_RE = re.compile(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+)")
+APT_REMV_RE = re.compile(r"^Remv (\S+)")
+
+
+def parse_apt_sim(text):
+    """`apt-get -s dist-upgrade` -> ([(package, old|None, new)], [removed packages])."""
+    inst, remv = [], []
+    for line in text.splitlines():
+        m = APT_INST_RE.match(line)
+        if m:
+            inst.append((m.group(1).split(":")[0], m.group(2), m.group(3)))
+            continue
+        m = APT_REMV_RE.match(line)
+        if m:
+            remv.append(m.group(1).split(":")[0])
+    return inst, remv
+
+
+def upgrade_blockers(inst, source_versions):
+    """Packages the target would get newer than the source has them."""
+    out = []
+    for pkg, _old, new in inst:
+        have = source_versions.get(pkg)
+        if have is None:
+            if PINNED_NEW.match(pkg):
+                out.append(f"{pkg} {new} (not on {NODE})")
+        elif deb_cmp(new, have) > 0:
+            out.append(f"{pkg} {new} (> {have})")
+    return out
+
+
+def upgrade_due(cfg, args, last, started):
+    """Should this run update the target? -> (bool, reason)."""
+    if getattr(args, "upgrade", None) is not None:
+        return bool(args.upgrade), "requested" if args.upgrade else "not requested"
+    mode = cfg["REMOTE_UPGRADE"]
+    if mode == "always":
+        return True, "REMOTE_UPGRADE=always"
+    if mode == "first-sunday":
+        if started.weekday() == 6 and started.day <= 7:
+            return True, "first Sunday of the month"
+        checked = parse_iso((last or {}).get("checked"))
+        if checked and started - checked > dt.timedelta(days=int(cfg["UPGRADE_CATCHUP_DAYS"])):
+            return True, f"last check older than {cfg['UPGRADE_CATCHUP_DAYS']} days"
+        return False, "not the first Sunday"
+    return False, f"REMOTE_UPGRADE={mode}"
+
+
+def source_versions():
+    p = LOCAL.run("dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version}\\n'", timeout=60)
+    out = {}
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "ii":
+            out[parts[1].split(":")[0]] = parts[2]
+    return out
+
+
+def upgrade_remote(ctx):
+    """Install the target's package updates; never newer than the source, never removals."""
+    cfg, R, st = ctx.cfg, ctx.remote, ctx.status
+    rec = dict(st.d.get("upgrade") or {})
+    rec.update(checked=now_iso(), result="error", message="", packages=[], count=0, kernel=False)
+    st.set(code="upgrading", message=f"Updating {R.name}")
+    LOG(f"Updates on {R.name} …")
+    try:
+        p = R.run("qm list", timeout=60)
+        running = [line.split()[0] for line in p.stdout.splitlines()[1:]
+                   if len(line.split()) > 2 and line.split()[2] == "running"]
+        busy = [v for v in vmid_list(cfg) if v in running]
+        if busy:
+            raise GuestError(f"replicas running on {R.name}: {' '.join(busy)}", "skipped")
+        p = R.run("apt-get update -q", check=False, timeout=600)
+        if p.returncode != 0:
+            raise GuestError(f"apt-get update failed: {(p.stderr or p.stdout).strip().splitlines()[-1:]}")
+        for w in [line for line in p.stderr.splitlines() if line.startswith("W:")][:3]:
+            LOG(f"  {w[:200]}")
+        ctx.check_abort()
+        inst, remv = parse_apt_sim(R.run(f"{APT_ENV} -s dist-upgrade", timeout=300).stdout)
+        if remv:
+            raise GuestError(f"would remove {', '.join(remv[:10])}", "blocked")
+        if not inst:
+            rec.update(result="current", message="already up to date", last_success=rec["checked"])
+            LOG(f"  {R.name} is up to date.")
+            return rec
+        blockers = upgrade_blockers(inst, source_versions())
+        if blockers:
+            raise GuestError(f"{NODE} first: {', '.join(blockers[:5])}"
+                             + (f" and {len(blockers) - 5} more" if len(blockers) > 5 else ""), "blocked")
+        names = [pkg for pkg, _o, _n in inst]
+        LOG(f"  {len(inst)} package(s): {' '.join(names[:40])}{' …' if len(names) > 40 else ''}")
+        ctx.check_abort()
+        p = R.run(f"{APT_ENV} -y dist-upgrade", check=False, timeout=int(cfg["UPGRADE_TIMEOUT"]))
+        for line in (p.stdout + p.stderr).strip().splitlines()[-8:]:
+            LOG(f"  | {line[:200]}")
+        if p.returncode != 0:
+            raise GuestError(f"apt-get dist-upgrade -> {p.returncode}")
+        rec.update(result="ok", count=len(inst), packages=names[:60],
+                   kernel=any(n.startswith("proxmox-kernel-") for n in names),
+                   message=f"{len(inst)} package(s) updated", last_success=rec["checked"])
+        LOG(f"  {rec['message']}" + (" – new kernel from the next boot on" if rec["kernel"] else ""))
+    except GuestError as e:
+        rec.update(result=e.args[1] if len(e.args) > 1 else "error", message=str(e.args[0])[:300])
+        LOG(f"  Updates {rec['result']}: {rec['message']}")
+    except (CmdError, subprocess.TimeoutExpired, OSError) as e:
+        rec.update(result="error", message=str(e)[:300])
+        LOG(f"  Updates failed: {rec['message']}")
+    return rec
+
+
+def cmd_upgrade_check(cfg, args):
+    """Show what the next run would update on the target, without installing anything."""
+    st = Status()
+    due, reason = upgrade_due(cfg, argparse.Namespace(upgrade=None), st.d.get("upgrade"), now())
+    print(f"REMOTE_UPGRADE={cfg['REMOTE_UPGRADE']}: a run now would {'' if due else 'not '}update ({reason})")
+    last = st.d.get("upgrade") or {}
+    if last:
+        print(f"Last check: {fmt_time(last.get('checked'))} · {last.get('result')} · {last.get('message', '')}")
+    R = Remote(cfg)
+    if not R.ready(cfg["REMOTE_POOL"]):
+        print(f"{R.name} is not reachable.")
+        return 0
+    try:
+        if args.refresh:
+            R.run("apt-get update -q", check=False, timeout=600)
+        inst, remv = parse_apt_sim(R.run(f"{APT_ENV} -s dist-upgrade", timeout=300).stdout)
+        blockers = upgrade_blockers(inst, source_versions())
+    finally:
+        R.close()
+    print(f"{R.name}: {len(inst)} package(s) to update, {len(remv)} to remove")
+    for pkg, old, new in inst:
+        print(f"  {pkg} {old or '(new)'} -> {new}")
+    for pkg in remv:
+        print(f"  REMOVE {pkg}  -> would block the update")
+    for b in blockers:
+        print(f"  HELD BACK {b}")
+    return 0
+
+
 def cmd_run(cfg, args):
     if args.from_request:
         req = load_json(REQUEST_FILE) or {}
@@ -1191,9 +1390,9 @@ def cmd_run(cfg, args):
             os.remove(REQUEST_FILE)
         except OSError:
             pass
-        for k in ("full", "force", "shutdown", "vm", "buffer"):
+        for k in ("full", "force", "shutdown", "vm", "buffer", "upgrade"):
             v = req.get(k)
-            if v is not None and v is not False and v != []:
+            if v is not None and (v is not False or k == "upgrade") and v != []:
                 setattr(args, k, v)
     vmids = args.vm or vmid_list(cfg)
     if not vmids:
@@ -1212,13 +1411,16 @@ def cmd_run(cfg, args):
     LOG.open_file(int(cfg["LOG_KEEP"]))
     st = ctx.status
     policy = args.shutdown or cfg["SHUTDOWN"]
+    started = now()
+    want_upgrade, upgrade_reason = upgrade_due(cfg, args, st.d.get("upgrade"), started)
     st.set(code="starting", message="Starting", pid=os.getpid(), version=VERSION,
            run={"started": now_iso(), "finished": None, "result": "running", "vm_total": len(vmids),
                 "vm_index": 0, "percent": 0, "full": bool(args.full), "shutdown_policy": policy,
                 "log": LOG.path, "remote_shutdown": False})
     LOG(f"zfs-mirror {VERSION}: {NODE} → {ctx.remote.name}, guests {' '.join(vmids)}"
         f"{', full' if args.full else ''}, shutdown: {policy}, "
-        f"buffer: {f'{ctx.buffer_mb} MiB' if ctx.buffer_mb else 'off'}")
+        f"buffer: {f'{ctx.buffer_mb} MiB' if ctx.buffer_mb else 'off'}, "
+        f"updates: {'yes' if want_upgrade else 'no'} ({upgrade_reason})")
 
     result, message, woken, errors = "error", "", False, 0
     try:
@@ -1239,6 +1441,14 @@ def cmd_run(cfg, args):
     except (GuestError, CmdError, subprocess.TimeoutExpired, OSError) as e:
         result, message = "error", str(e)[:300]
     LOG(f"Result: {result} – {message}")
+
+    if result == "ok" and want_upgrade and ctx.remote.port_open():
+        try:
+            st.set(upgrade=upgrade_remote(ctx))
+        except Aborted:
+            result, message = "aborted", "Run was aborted during the updates"
+            st.set(upgrade=dict(st.d.get("upgrade") or {}, checked=now_iso(), result="aborted",
+                                message="aborted"))
 
     shutdown = False
     if result != "aborted" and (result == "ok" or cfg["SHUTDOWN_ON_ERROR"] == "yes"):
@@ -1354,10 +1564,12 @@ def cmd_status(cfg, args):
         "remote": {"name": cfg["REMOTE_NAME"], "host": cfg["REMOTE"], "online": online},
         "trim": trim,
         "pools": pools,
+        "upgrade": st.get("upgrade"),
         "vms": vms,
         "stale_vms": stale_vms,
         "failed_vms": failed_vms,
-        "problem": code in ("error", "aborted") or bool(stale_vms) or bool(failed_vms),
+        "problem": code in ("error", "aborted") or bool(stale_vms) or bool(failed_vms)
+                   or (st.get("upgrade") or {}).get("result") == "error",
         "version": VERSION,
     }
     print(json.dumps(out, ensure_ascii=False))
@@ -1375,7 +1587,7 @@ def cmd_start(cfg, args):
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(REQUEST_FILE, "w") as f:
         json.dump({"full": args.full, "force": args.force, "shutdown": args.shutdown, "vm": args.vm,
-                   "buffer": args.buffer,
+                   "buffer": args.buffer, "upgrade": args.upgrade,
                    "requested": now_iso()}, f)
     st = Status()
     st.set(code="starting", message="Starting")
@@ -1498,6 +1710,11 @@ def main(argv=None):
         p.add_argument("--force", action="store_true", help="overwrite changed replicas")
         p.add_argument("--shutdown", choices=["always", "if-woken", "never"], help="shut down the target afterwards")
         p.add_argument("--buffer", type=int, metavar="MiB", help="buffer per transfer (0 = off)")
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--upgrade", dest="upgrade", action="store_const", const=True, default=None,
+                       help="install the target's package updates after mirroring")
+        g.add_argument("--no-upgrade", dest="upgrade", action="store_const", const=False,
+                       help="do not update the target in this run")
 
     p = sub.add_parser("run", help="mirror now")
     run_opts(p)
@@ -1514,14 +1731,17 @@ def main(argv=None):
     p.add_argument("--local-only", action="store_true")
     p.add_argument("--remote-only", action="store_true")
     sub.add_parser("setup-tags", help="set tag colors")
+    p = sub.add_parser("upgrade-check", help="show the target's pending updates, install nothing")
+    p.add_argument("--refresh", action="store_true", help="run apt-get update on the target first")
 
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
-    if args.cmd in ("run", "start", "cleanup") and not cfg["REMOTE"]:
+    if args.cmd in ("run", "start", "cleanup", "upgrade-check") and not cfg["REMOTE"]:
         print(f"REMOTE is not set (enter the target host in {args.config}).", file=sys.stderr)
         return 2
     handler = {"run": cmd_run, "start": cmd_start, "stop": cmd_stop, "status": cmd_status,
-               "refresh": cmd_refresh, "cleanup": cmd_cleanup, "setup-tags": cmd_setup_tags}[args.cmd]
+               "refresh": cmd_refresh, "cleanup": cmd_cleanup, "setup-tags": cmd_setup_tags,
+               "upgrade-check": cmd_upgrade_check}[args.cmd]
     return handler(cfg, args)
 
 

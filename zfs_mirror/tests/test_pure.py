@@ -188,6 +188,56 @@ class PureTests(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertEqual(res, [False])
 
+    def test_deb_cmp(self):
+        cases = [
+            ("1.0", "1.0", 0), ("1.0", "1.0-0", 0), ("1.0-1", "1.0-2", -1), ("2.4.4-pve1", "2.4.4-pve2", -1),
+            ("1.0~rc1", "1.0", -1), ("1.0", "1.0+deb13u1", -1), ("1:0.9", "2.0", 1), ("9.3.1", "9.3.10", -1),
+            ("7.0.14-33", "7.0.14-4", 1), ("1.2a", "1.2", 1), ("1.2~", "1.2~~", 1), ("10", "9", 1),
+        ]
+        for a, b, want in cases:
+            self.assertEqual(zm.deb_cmp(a, b), want, (a, b))
+            self.assertEqual(zm.deb_cmp(b, a), -want, (b, a))
+
+    def test_parse_apt_sim(self):
+        text = """NOTE: This is only a simulation!
+Inst pve-manager [9.3.1] (9.3.2 Proxmox:9.3/trixie [amd64]) []
+Inst proxmox-kernel-7.0.15-1-pve-signed (7.0.15-1 Proxmox:9.3/trixie [amd64])
+Inst libc6:amd64 [2.41-12] (2.41-12+deb13u1 Debian-Security:13/stable-security [amd64])
+Remv foo [1.0]
+Conf pve-manager (9.3.2 Proxmox:9.3/trixie [amd64])
+"""
+        inst, remv = zm.parse_apt_sim(text)
+        self.assertEqual(inst, [("pve-manager", "9.3.1", "9.3.2"),
+                                ("proxmox-kernel-7.0.15-1-pve-signed", None, "7.0.15-1"),
+                                ("libc6", "2.41-12", "2.41-12+deb13u1")])
+        self.assertEqual(remv, ["foo"])
+
+    def test_upgrade_blockers(self):
+        src = {"pve-manager": "9.3.2", "libc6": "2.41-12", "tailscale": "1.0"}
+        inst = [("pve-manager", "9.3.1", "9.3.2"), ("libc6", "2.41-11", "2.41-12+deb13u1"),
+                ("proxmox-kernel-7.0.15-1-pve-signed", None, "7.0.15-1"), ("htop", "3.3", "3.4")]
+        b = zm.upgrade_blockers(inst, src)
+        self.assertEqual(len(b), 2)
+        self.assertTrue(b[0].startswith("libc6 "))
+        self.assertTrue(b[1].startswith("proxmox-kernel-"))
+
+    def test_upgrade_due(self):
+        import argparse
+        import datetime as dt
+        tz = dt.timezone.utc
+        first_sun = dt.datetime(2027, 1, 3, 2, 0, tzinfo=tz)
+        second_sun = dt.datetime(2027, 1, 10, 2, 0, tzinfo=tz)
+        monday = dt.datetime(2027, 1, 4, 0, 30, tzinfo=tz)
+        none = argparse.Namespace(upgrade=None)
+        cfg = dict(zm.DEFAULTS, REMOTE_UPGRADE="first-sunday")
+        self.assertTrue(zm.upgrade_due(cfg, none, None, first_sun)[0])
+        self.assertFalse(zm.upgrade_due(cfg, none, None, second_sun)[0])
+        self.assertFalse(zm.upgrade_due(cfg, none, {"checked": "2027-01-03T03:00:00+00:00"}, monday)[0])
+        self.assertTrue(zm.upgrade_due(cfg, none, {"checked": "2026-11-01T03:00:00+00:00"}, monday)[0])
+        self.assertFalse(zm.upgrade_due(cfg, argparse.Namespace(upgrade=False), None, first_sun)[0])
+        self.assertFalse(zm.upgrade_due(dict(zm.DEFAULTS), none, None, first_sun)[0])
+        self.assertTrue(zm.upgrade_due(dict(zm.DEFAULTS), argparse.Namespace(upgrade=True), None, monday)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

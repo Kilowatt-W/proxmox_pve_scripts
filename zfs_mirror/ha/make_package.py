@@ -52,6 +52,7 @@ command_line:
         - problem
         - trim
         - pools
+        - upgrade
         - version
   - switch:
       name: ZFS mirror run
